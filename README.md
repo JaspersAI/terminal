@@ -5,7 +5,7 @@
 <h1 align="left">Jaspers Terminal</h1>
 
 <p align="left">
-  Open-inference desktop terminal and spreadsheet grid for public-market research, source-available under BSL 1.1.
+  Open-inference desktop workspace for public-market research and execution, source-available under BSL 1.1.
 </p>
 
 <p align="left">
