@@ -198,17 +198,17 @@ export function clearChat(chat: string): void {
  * holds masked out of it. For a thread a run has just ended on, with the steps that run took, or one
  * something was just said into, which took none.
  */
-export function file(chat: string, history: Turn[], steps: string[] = []): void {
-  if (forgotten.has(chat)) return
+export function file(chat: string, history: Turn[], steps: string[] = []): Promise<void> {
+  if (forgotten.has(chat)) return Promise.resolve()
   const secrets = knownSecrets()
   const exchange = lastExchange(history, secrets)
-  if (!exchange) return
+  if (!exchange) return Promise.resolve()
   const now = Date.now()
   const masked = maskExchange({ ...exchange, at: now, steps }, secrets)
-  void fileExchange(chat, now, masked)
   if (chat === CENTRAL_CHAT) {
     recordSessionExchange(masked, now)
   }
+  return fileExchange(chat, now, masked)
 }
 
 /**

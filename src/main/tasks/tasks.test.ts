@@ -4,7 +4,8 @@ import { registerHooks } from 'node:module'
 import path from 'node:path'
 import { after, test, type TestContext } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { dayOf, nextLocalDayStart, overBudget } from '../../shared/agent/budget.ts'
+import { BUDGET_NOTE, dayOf, nextLocalDayStart, overBudget } from '../../shared/agent/budget.ts'
+import { CENTRAL_CHAT } from '../../shared/agent/history.ts'
 import { STARTUP_GRACE_MS, taskStatus, type Task } from '../../shared/tasks/tasks.ts'
 
 interface FakeMainState {
@@ -137,6 +138,7 @@ test('exhausted daily budget pauses LLM tasks with one notice, leaves call and q
   }
 
   const askCalls: { id: string; instructions: string; manual?: boolean }[] = []
+  const centralWarnings: { workspaceId: string; note: string; reply: string }[] = []
   let refreshCount = 0
   let watchCount = 0
   let watchPayload = 'v1'
@@ -160,6 +162,10 @@ test('exhausted daily budget pauses LLM tasks with one notice, leaves call and q
       return { text: `ran ${req.id}`, inRoom: Boolean(req.roomId) }
     },
     intoChat: async () => true,
+    intoCentral: async (workspaceId, note, reply) => {
+      centralWarnings.push({ workspaceId, note, reply })
+      return true
+    },
     budgetBlock: async (at) => {
       const limit = fakeState.budgets.dailyTokens
       const used = spentByDay.get(dayOf(at)) ?? 0
@@ -226,7 +232,12 @@ test('exhausted daily budget pauses LLM tasks with one notice, leaves call and q
   await advance(2 * 60_000)
   assert.equal(askCalls.length, 2)
   assert.equal(fakeNotices.length, 1, 'expected exactly one daily-budget exhaustion notice once 1,000 cap is crossed')
+  assert.equal(fakeNotices[0]!.chat, CENTRAL_CHAT, 'notice links to Central once warning is filed there')
   assert.match(fakeNotices[0]!.text, /1,200 of 1,000 tokens/)
+  assert.equal(centralWarnings.length, 1, 'expected exactly one daily-budget warning posted in Central')
+  assert.equal(centralWarnings[0]!.note, BUDGET_NOTE)
+  assert.match(centralWarnings[0]!.reply, /1,200 of 1,000 tokens/)
+  assert.match(centralWarnings[0]!.reply, /Paused: t1 \(room_91\), t2 \(room_92\)\./)
 
   // Both t1 and t2 are immediately paused for daily budget, with zero failed runs recorded.
   const stateAfterCap = new Map(fakeState.tasks.map((one) => [one.id, one]))
@@ -243,6 +254,7 @@ test('exhausted daily budget pauses LLM tasks with one notice, leaves call and q
   await advance(60 * 60_000)
   assert.equal(askCalls.length, 2, 'budget-paused tasks must not invoke runAsk while budget is spent')
   assert.equal(fakeNotices.length, 1, 'no duplicate notices across repeated intervals')
+  assert.equal(centralWarnings.length, 1, 'no duplicate Central warnings across repeated intervals')
   assert.ok(refreshCount > refreshesBeforeHour, 'zero-token refresh call task keeps running')
   assert.ok(watchCount > watchesBeforeHour, 'unchanged watch task keeps polling')
 
@@ -259,6 +271,7 @@ test('exhausted daily budget pauses LLM tasks with one notice, leaves call and q
     'budget-paused',
   )
   assert.equal(fakeNotices.length, 1, 'watch joining budget pause does not emit a duplicate notice')
+  assert.equal(centralWarnings.length, 1, 'watch joining budget pause does not emit a duplicate Central warning')
 
   // Manual Run now on budget-paused t1 runs as user-initiated immediately while keeping background schedule held.
   scheduler.runTaskNow(t1.id)
@@ -293,6 +306,7 @@ test('exhausted daily budget pauses LLM tasks with one notice, leaves call and q
     'tWatch delivered the preserved delta once the next-day budget opened',
   )
   assert.equal(fakeNotices.length, noticesBeforeDay2 + 1, 'day 2 exhaustion emits one notice for day 2')
+  assert.equal(centralWarnings.length, 2, 'day 2 exhaustion posts one Central warning for day 2')
   assert.equal(
     taskStatus(
       fakeState.tasks.find((one) => one.id === t1.id)!,
@@ -344,6 +358,7 @@ test('mid-run daily budget exhaustion in agentLoop pauses tasks cleanly with one
 
   let spent = 800
   let askAttempts = 0
+  const centralWarnings: { workspaceId: string; note: string; reply: string }[] = []
 
   scheduler.startTasks({
     toolExists: () => true,
@@ -356,6 +371,10 @@ test('mid-run daily budget exhaustion in agentLoop pauses tasks cleanly with one
       return { text: 'ok', inRoom: true }
     },
     intoChat: async () => true,
+    intoCentral: async (workspaceId, note, reply) => {
+      centralWarnings.push({ workspaceId, note, reply })
+      return true
+    },
     budgetBlock: async (at) => {
       const limit = fakeState.budgets.dailyTokens
       const message = overBudget({ input: spent, output: 0 }, limit)
@@ -368,7 +387,7 @@ test('mid-run daily budget exhaustion in agentLoop pauses tasks cleanly with one
   const roomTask = scheduler.scheduleTask(
     {
       workspaceId: 'ws-1',
-      roomId: 'room_42',
+      roomId: 'f42',
       instructions: 'Deep multi-round check',
       executeAt: Date.now() + 60_000,
       every: 60_000,
@@ -382,9 +401,97 @@ test('mid-run daily budget exhaustion in agentLoop pauses tasks cleanly with one
   await advance(5 * 60_000)
   assert.equal(askAttempts, 1, 'ran once, hit mid-run budget cap, and held all subsequent intervals')
   assert.equal(fakeNotices.length, 1, 'emitted exactly one notice')
+  assert.equal(fakeNotices[0]!.chat, CENTRAL_CHAT)
+  assert.equal(centralWarnings.length, 1, 'posted exactly one warning in Central')
+  assert.equal(centralWarnings[0]!.note, BUDGET_NOTE)
+  assert.match(centralWarnings[0]!.reply, /Paused: t1 \(room_42\)\./)
   const updated = fakeState.tasks.find((one) => one.id === roomTask.id)!
   assert.equal(taskStatus(updated, Date.now()), 'budget-paused')
   assert.equal(updated.lastRun, null, 'did not record a failed run in lastRun')
   assert.equal(updated.history.length, 0, 'did not pollute task.history with budget failures')
+  scheduler.stopTasks()
+})
+
+test('concurrent budget exhaustion emits exactly one Central warning and falls back to a plain notice if Central is unavailable', async (t: TestContext) => {
+  const startEpoch = Date.parse('2026-11-29T15:00:00Z')
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: startEpoch })
+
+  const advance = async (ms: number): Promise<void> => {
+    const step = 2_500
+    let remaining = ms
+    while (remaining > 0) {
+      const chunk = Math.min(remaining, step)
+      t.mock.timers.tick(chunk)
+      await flushMicrotasks()
+      remaining -= chunk
+    }
+  }
+
+  fakeNotices.length = 0
+  fakeWatches.clear()
+  fakeState = {
+    ...fakeState,
+    tasks: [],
+    taskSeq: 0,
+    budgets: { dailyTokens: 1_000 },
+  }
+
+  let centralCalls = 0
+  let resolveCentral: ((ok: boolean) => void) | null = null
+
+  scheduler.startTasks({
+    toolExists: () => true,
+    runCall: async () => 'payload',
+    runAsk: async () => ({ text: 'ok', inRoom: true }),
+    intoChat: async () => true,
+    intoCentral: () => {
+      centralCalls++
+      return new Promise<boolean>((resolve) => {
+        resolveCentral = resolve
+      })
+    },
+    budgetBlock: async (at) => {
+      const limit = fakeState.budgets.dailyTokens
+      const message = overBudget({ input: 1_500, output: 0 }, limit)
+      return message ? { message, resetAt: nextLocalDayStart(at), dailyTokens: limit } : null
+    },
+  })
+
+  await advance(STARTUP_GRACE_MS)
+
+  const dueAt = Date.now() + 60_000
+  scheduler.scheduleTask(
+    {
+      workspaceId: 'ws-1',
+      roomId: 'f4',
+      instructions: 'Room 4 check',
+      executeAt: dueAt,
+      every: 15 * 60_000,
+      at: null,
+      speak: 'always',
+      call: null,
+    },
+    Date.now(),
+  )
+  scheduler.scheduleTask(
+    {
+      workspaceId: 'ws-1',
+      roomId: 'f5',
+      instructions: 'Room 5 check',
+      executeAt: dueAt,
+      every: 15 * 60_000,
+      at: null,
+      speak: 'always',
+      call: null,
+    },
+    Date.now(),
+  )
+
+  await advance(60_000)
+  assert.equal(centralCalls, 1, 'two tasks hitting the cap on the same tick invoke intoCentral only once')
+  resolveCentral!(false)
+  await flushMicrotasks()
+  assert.equal(fakeNotices.length, 1, 'falls back to one plain notice when Central could not file the warning')
+  assert.equal(fakeNotices[0]!.chat, undefined)
   scheduler.stopTasks()
 })

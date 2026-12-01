@@ -13,6 +13,7 @@ import {
   transcript,
   type Exchange,
 } from './transcript.ts'
+import { BUDGET_NOTE } from './budget.ts'
 import { HANDED, handedTurn } from './typed.ts'
 import { WELCOME_NOTE } from './welcome.ts'
 
@@ -86,6 +87,19 @@ test('a welcome message is the assistant speaking unasked, one exchange per mess
 test('a question that reads like the welcome note is still a question', () => {
   const turns = [user(`${WELCOME_NOTE} Really?`), said('Yes.')]
   assert.deepEqual(transcript(turns, 5), [{ question: `${WELCOME_NOTE} Really?`, answer: 'Yes.' }])
+})
+
+test('a daily budget warning is filed in Central with no user question over it, and lastExchange reads it cleanly', () => {
+  const warning = "The day's budget for work that runs on its own is spent: 1,200 of 1,000 tokens."
+  const turns = [user('Chart SPY'), said('Placed it.'), user(BUDGET_NOTE), said(warning)]
+  assert.deepEqual(transcript(turns, 5), [
+    { question: 'Chart SPY', answer: 'Placed it.' },
+    { question: '', answer: warning },
+  ])
+  assert.deepEqual(lastExchange(turns), { question: '', answer: warning })
+  assert.deepEqual(transcript([user(`${BUDGET_NOTE} Why?`), said('Because.')], 5), [
+    { question: `${BUDGET_NOTE} Why?`, answer: 'Because.' },
+  ])
 })
 
 test('a question that reads like the note is still a question', () => {

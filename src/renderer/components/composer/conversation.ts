@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react'
 import { rejoin } from '../../../shared/agent/transcript'
 import { dispatch } from '../../lib/state'
-import { PAGE, type ComposerRequest } from './request'
+import { PAGE, syncCentralSaid, type ComposerRequest } from './request'
 
 const ANSWER_MS = 15_000
 const FADE_MS = 500
@@ -41,7 +41,13 @@ export function useEarlier({
     return () => {
       live = false
     }
-  }, [when, idle, said, welcome])
+  }, [when, idle, welcome])
+
+  useEffect(() => {
+    if (!when || !said || request.working) return
+    shown.current = true
+    syncCentralSaid(said)
+  }, [when, said, request.working])
 
   const head = earlier[0]?.id
   const reading = useRef(false)

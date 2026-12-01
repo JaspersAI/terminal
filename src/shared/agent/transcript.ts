@@ -1,6 +1,7 @@
 import type { Citation, Turn } from '../llm/llm'
 import { stripSkillContent } from '../skills/skills.ts'
 import { shownQuestion, stripAttachedFiles } from './attachments.ts'
+import { BUDGET_NOTE } from './budget.ts'
 import { writtenPart } from './typed.ts'
 import { WELCOME_NOTE } from './welcome.ts'
 
@@ -99,7 +100,9 @@ export function transcript(turns: Turn[], limit: number, secrets: string[] = [])
           ? { question: '', answer: '', task }
           : turn.text === WELCOME_NOTE
             ? { question: '', answer: '', welcome: true }
-            : { question: typed(turn.text), answer: '' },
+            : turn.text === BUDGET_NOTE
+              ? { question: '', answer: '' }
+              : { question: typed(turn.text), answer: '' },
       )
     } else if (turn.role === 'assistant' && exchanges.length > 0) {
       // The reply that ends the run is the last one written here, and only it has sources to show.

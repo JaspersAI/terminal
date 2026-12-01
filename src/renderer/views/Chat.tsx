@@ -12,6 +12,7 @@ import {
 import { usePublish } from '@jaspers-ai/sdk'
 import { askedIn } from '../../shared/agent/asking'
 import { withAttachments } from '../../shared/agent/attachments'
+import { CENTRAL_CHAT } from '../../shared/agent/history'
 import { elementZoom } from '../../shared/grid/grid'
 import { AttachButton, useAttachments, useFileDrop } from '../components/composer/Attachments'
 import { useEarlier, useNoticeTimer } from '../components/composer/conversation'
@@ -84,8 +85,8 @@ export function Chat({ panel }: ViewProps): ReactElement {
   )
   const menuOpen = matches.length > 0 && menuClosedOn !== draft
   const active = Math.min(menuIndex, Math.max(0, matches.length - 1))
-  const notice = notices.find((one) => one.chat !== workspaceId) ?? null
-  const told = notices.find((one) => one.chat === workspaceId)?.id ?? null
+  const notice = notices.find((one) => one.chat !== CENTRAL_CHAT && one.chat !== workspaceId) ?? null
+  const told = notices.find((one) => one.chat === CENTRAL_CHAT || one.chat === workspaceId)?.id ?? null
   const welcome = useAppState((s) => (s.welcome?.workspaceId === workspaceId ? s.welcome.said : null))
   const onboarding = useAppState((s) => s.welcome?.onboarding ?? null)
   const anchorTop =

@@ -27,7 +27,9 @@ import {
   type TaskInput,
   type TaskPatch,
 } from '../../shared/tasks/tasks'
-import { isBudgetExhaustedError, nextLocalDayStart } from '../../shared/agent/budget'
+import { BUDGET_NOTE, budgetCentralWarning, isBudgetExhaustedError, nextLocalDayStart } from '../../shared/agent/budget'
+import { CENTRAL_CHAT } from '../../shared/agent/history'
+import { LOOP_ID, loopName } from '../../shared/loops/loops'
 import { delta, type Delta } from '../../shared/tasks/delta'
 import { TASK_COMMANDS_MAX } from '../../shared/app/pro-mode'
 import type { TaskAskResult, TaskRequest } from '../agent/orchestrator'
@@ -58,6 +60,8 @@ export interface SchedulerDeps {
   runAsk(task: TaskRequest): Promise<TaskAskResult>
   /** A reply, into the room's conversation when `roomId` is given, else the workspace's. Resolves whether it went in. */
   intoChat(workspaceId: string, task: string, reply: string, roomId?: string | null): Promise<boolean>
+  /** Posts a single scheduler-level warning into Central's conversation and thread. Resolves whether it went in. */
+  intoCentral?: (workspaceId: string, note: string, reply: string) => Promise<boolean>
   /** Whether today's autonomous background token budget is exhausted, and when the next local day begins. */
   budgetBlock?: (at: number) => Promise<BudgetBlock | null>
   /** Called when a timer fires late enough past its deadline that the machine woke before resume arrived. */
@@ -128,8 +132,9 @@ function flushExpiredBudgetPauses(at = now()): void {
   })
 }
 
-function holdForDailyBudget(triggeredTaskId: string | undefined, blocked: BudgetBlock): void {
+async function holdForDailyBudget(triggeredTaskId: string | undefined, blocked: BudgetBlock): Promise<void> {
   let heldAny = false
+  let pausedTasks: Task[] = []
   update((state) => {
     const stopped =
       triggeredTaskId === undefined
@@ -137,6 +142,7 @@ function holdForDailyBudget(triggeredTaskId: string | undefined, blocked: Budget
         : state.tasks.map((t) => (t.id === triggeredTaskId && t.running ? { ...t, running: false } : t))
     const paused = pauseTasksForDailyBudget(stopped, blocked.resetAt, triggeredTaskId)
     if (paused !== stopped) heldAny = true
+    pausedTasks = paused.filter((t) => t.enabled && t.budgetPausedUntil === blocked.resetAt)
     return paused === state.tasks ? state : { ...state, tasks: paused }
   })
   if (!heldAny && triggeredTaskId === undefined) return
@@ -144,7 +150,16 @@ function holdForDailyBudget(triggeredTaskId: string | undefined, blocked: Budget
   if (budgetNotifiedKey !== key) {
     budgetNotifiedKey = key
     console.log(`[tasks] daily budget spent; paused scheduled tasks until ${new Date(blocked.resetAt).toISOString()}`)
-    addNotice('tasks', blocked.message)
+    const pausedInfo = pausedTasks.map((t) => ({
+      id: t.id,
+      roomName: t.roomId ? (LOOP_ID.test(t.roomId) ? loopName(t.roomId) : t.roomId) : null,
+    }))
+    const warning = budgetCentralWarning(blocked.message, pausedInfo)
+    const run = deps
+    const inChat = run?.intoCentral
+      ? await run.intoCentral(getState().currentWorkspaceId, BUDGET_NOTE, warning).catch(() => false)
+      : false
+    addNotice('tasks', blocked.message, inChat ? CENTRAL_CHAT : undefined)
   }
 }
 
@@ -169,7 +184,7 @@ async function reconcileBudgetChange(): Promise<void> {
     return
   }
   if (hasPendingBudgetTaskBefore(getState().tasks, blocked.resetAt)) {
-    holdForDailyBudget(undefined, blocked)
+    await holdForDailyBudget(undefined, blocked)
   }
 }
 
@@ -427,7 +442,7 @@ async function execute(task: Task, options?: { manual?: boolean }): Promise<void
   if (!manual && current.call === null && run.budgetBlock) {
     const blocked = await run.budgetBlock(at)
     if (blocked) {
-      holdForDailyBudget(current.id, blocked)
+      await holdForDailyBudget(current.id, blocked)
       return
     }
   }
@@ -481,7 +496,7 @@ async function execute(task: Task, options?: { manual?: boolean }): Promise<void
           if (previousWatchText !== null) {
             await watch({ task: current.id, at: Math.max(at, now()), text: previousWatchText })
           }
-          holdForDailyBudget(current.id, blocked)
+          await holdForDailyBudget(current.id, blocked)
           return
         }
       }
@@ -504,7 +519,7 @@ async function execute(task: Task, options?: { manual?: boolean }): Promise<void
       await watch({ task: current.id, at: Math.max(at, now()), text: previousWatchText })
     }
     const atNow = now()
-    holdForDailyBudget(current.id, {
+    await holdForDailyBudget(current.id, {
       message: result,
       resetAt: nextLocalDayStart(atNow),
       dailyTokens: getState().budgets.dailyTokens,
@@ -535,7 +550,7 @@ async function execute(task: Task, options?: { manual?: boolean }): Promise<void
     if (!ok || manual || !run.budgetBlock || (current.call !== null && !found?.changed)) return
     const blocked = await run.budgetBlock(now())
     if (blocked && hasPendingBudgetTaskBefore(getState().tasks, blocked.resetAt)) {
-      holdForDailyBudget(undefined, blocked)
+      await holdForDailyBudget(undefined, blocked)
     }
   }
   const sink = routeTaskOutput(
