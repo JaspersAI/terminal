@@ -314,7 +314,7 @@ export async function said(workspaceId: string, note: string, text: string): Pro
     { role: 'assistant', text, toolCalls: [], raw: null, ...(citations.length > 0 ? { citations } : {}) },
   )
   keep(CENTRAL_CHAT, config, history)
-  file(CENTRAL_CHAT, history)
+  await file(CENTRAL_CHAT, history)
   return true
 }
 

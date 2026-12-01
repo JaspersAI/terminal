@@ -39,11 +39,44 @@ export function dayOf(at: number, timeZone?: string): string {
 
 export const BUDGET_EXHAUSTED_PREFIX = "The day's budget for work that runs on its own is spent:"
 
+/**
+ * The turn in front of an automatic daily-budget warning in Central's thread. The warning itself is
+ * the assistant's turn so Central knows it warned the user if they reply to raise the budget; this
+ * says what it is in the user's place so it never passes for something the user typed.
+ */
+export const BUDGET_NOTE =
+  '(The daily autonomous token budget was reached, and the warning below was posted in Central automatically.)'
+
+export interface PausedTaskSummary {
+  id: string
+  roomName?: string | null
+}
+
+const PAUSED_LIST_MAX = 6
+
 /** Whether a background run may take another round, and what to say when it may not. */
 export function overBudget(spent: Spent, budget: number): string | null {
   const used = spent.input + spent.output
   if (used < budget) return null
   return `${BUDGET_EXHAUSTED_PREFIX} ${used.toLocaleString()} of ${budget.toLocaleString()} tokens. Scheduled tasks are paused; it starts again tomorrow, and Settings > Data raises it.`
+}
+
+/**
+ * The single warning posted in Central when background scheduled tasks hit the daily token cap:
+ * starts with `message` (for exact token counts and reset rules), names any paused tasks/rooms, and
+ * tells the user they can reply right in Central to raise the daily task budget immediately.
+ */
+export function budgetCentralWarning(message: string, pausedTasks: readonly PausedTaskSummary[] = []): string {
+  const base = message.trim()
+  if (pausedTasks.length === 0) {
+    return `${base}\n\nReply here if you'd like me to raise the daily task budget now.`
+  }
+  const shown = pausedTasks
+    .slice(0, PAUSED_LIST_MAX)
+    .map((one) => (one.roomName ? `${one.id} (${one.roomName})` : one.id))
+  const extra = pausedTasks.length - shown.length
+  const list = extra > 0 ? `${shown.join(', ')}, and ${extra} more` : shown.join(', ')
+  return `${base}\n\nPaused: ${list}. Reply here if you'd like me to raise the daily task budget now.`
 }
 
 /** Whether a failure message came from exhausting the daily autonomous token budget. */

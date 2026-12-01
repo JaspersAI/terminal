@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
+  BUDGET_NOTE,
+  budgetCentralWarning,
   dayOf,
   DAILY_TOKENS_DEFAULT,
   DAILY_TOKENS_MIN,
@@ -57,4 +59,29 @@ test('a budget the user typed is a number, and not a silly one', () => {
   assert.equal(readBudget(12.6), DAILY_TOKENS_MIN)
   assert.equal(readBudget('nonsense'), DAILY_TOKENS_DEFAULT)
   assert.equal(readBudget(null), DAILY_TOKENS_MIN)
+})
+
+test('budgetCentralWarning formats a single Central warning with paused tasks and stays recognized as a budget notice', () => {
+  assert.match(BUDGET_NOTE, /^\(.*\)$/)
+  assert.doesNotMatch(BUDGET_NOTE, /\n/)
+
+  const base = overBudget({ input: 26_100_000, output: 0 }, 25_000_000)!
+  const empty = budgetCentralWarning(base)
+  assert.equal(isBudgetExhaustedError(empty), true)
+  assert.match(empty, /26,100,000 of 25,000,000 tokens/)
+  assert.match(empty, /Reply here/)
+  assert.doesNotMatch(empty, /Paused:/)
+
+  const named = budgetCentralWarning(base, [
+    { id: 't3', roomName: 'room_4' },
+    { id: 't10', roomName: null },
+  ])
+  assert.equal(isBudgetExhaustedError(named), true)
+  assert.match(named, /Paused: t3 \(room_4\), t10\./)
+
+  const many = budgetCentralWarning(
+    base,
+    Array.from({ length: 8 }, (_, i) => ({ id: `t${i + 1}`, roomName: `room_${i + 1}` })),
+  )
+  assert.match(many, /t6 \(room_6\), and 2 more\./)
 })

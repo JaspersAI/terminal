@@ -9,6 +9,7 @@ import {
   type WheelEvent as ReactWheelEvent,
 } from 'react'
 import { ADDED } from '../../../shared/agent/agent'
+import { isBudgetExhaustedError } from '../../../shared/agent/budget'
 import type { Citation } from '../../../shared/agent/citations'
 import type { Exchange } from '../../../shared/agent/transcript'
 import { isHumanExchange, parseRoomQuestion, type SharePerson } from '../../../shared/collab/collab'
@@ -333,10 +334,16 @@ const EarlierExchange = memo(function EarlierExchange({
             )}
           </div>
         </AgentTurn>
+      ) : exchange.question === '' && isBudgetExhaustedError(exchange.answer) ? (
+        <AgentTurn shared={sharedRoom !== undefined}>
+          <BudgetWarning text={exchange.answer} asOf={asOf} />
+        </AgentTurn>
       ) : (
         <>
           {/* The room's log is its owner's: what they asked is kept bare, and anyone else's is marked. */}
-          <Bubble text={exchange.question} sharedRoom={sharedRoom} unmarked={ownerOf(sharedRoom)} />
+          {exchange.question !== '' && (
+            <Bubble text={exchange.question} sharedRoom={sharedRoom} unmarked={ownerOf(sharedRoom)} />
+          )}
           {humanOnly ? (
             <p data-human-note className="text-right text-xs text-muted-foreground">
               {exchange.answer}
@@ -382,6 +389,26 @@ function AgentTurn({
     <div data-agent-turn className="flex items-start gap-2">
       <AgentAvatar size={20} className="mt-0.5" />
       <div className="min-w-0 flex-1">{children}</div>
+    </div>
+  )
+}
+
+/**
+ * The single daily autonomous-budget warning posted in Central when background tasks hit the cap:
+ * no user bubble over it, with a caution accent bar so it stands out cleanly from ordinary replies.
+ */
+function BudgetWarning({ text, asOf }: { text: string; asOf?: string }): ReactElement {
+  return (
+    <div data-budget-warning className="border-l-2 border-warning pl-3">
+      <p className="mb-1 text-xs font-medium text-warning">Daily task budget reached</p>
+      <div className="font-prose text-prose">
+        <MarkdownText source={text} />
+      </div>
+      {asOf && (
+        <p data-reply-timestamp className="mt-1 text-xs text-muted-foreground">
+          {asOf}
+        </p>
+      )}
     </div>
   )
 }

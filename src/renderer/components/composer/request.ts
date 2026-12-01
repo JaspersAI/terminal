@@ -160,10 +160,33 @@ export function useOrbOpen(): boolean {
   return useSyncExternalStore(subscribeCentral, () => getCentral().orbOpen)
 }
 
-async function reread(fresh: boolean, done: ReadonlySet<string> = over(store.live)): Promise<void> {
+async function reread(
+  fresh: boolean,
+  done: ReadonlySet<string> = over(store.live),
+  previewLatest = false,
+): Promise<void> {
   const past = await window.app.agent.history(PAGE).catch(() => null)
-  const earlier = past ? (fresh ? past : rejoin(store.earlier, past)) : store.earlier
-  emitStore({ earlier, live: without(store.live, done) })
+  if (!past) {
+    emitStore({ live: without(store.live, done) })
+    return
+  }
+  const earlier = fresh ? past : rejoin(store.earlier, past)
+  const latest = past[past.length - 1]
+  const latestText = latest?.answer || latest?.error || ''
+  emitStore({
+    earlier,
+    live: without(store.live, done),
+    ...(previewLatest && latestText && store.draft === '' ? { responsePreview: firstLineOf(latestText) } : {}),
+  })
+}
+
+let syncedSaid: string | null = null
+
+/** Re-reads Central's history once when an unasked message (such as a task reply or budget warning) lands in it. */
+export function syncCentralSaid(said: string): void {
+  if (said === syncedSaid) return
+  syncedSaid = said
+  void reread(false, over(store.live), true)
 }
 
 /**

@@ -4,7 +4,7 @@ import path from 'node:path'
 import { allScreensWithNotice, askForMissingSecret, dispatch, oneScreenOrNotice } from './actions'
 import { watchLoops } from './agent/loop'
 import { replicaAt, replicaQuery, replicaSource, replicaWatch, startCollab } from './collab/collab'
-import { registerAgentIpc, runTask, runTaskCall, taskSaid } from './agent/orchestrator'
+import { registerAgentIpc, runTask, runTaskCall, said, taskSaid } from './agent/orchestrator'
 import { registerWelcomeIpc } from './agent/welcome'
 import { closeAll, followSignIn, onMissingSecret, suspendRetries, wakeRetries } from './plugins/mcp'
 import { registerInstallIpc } from './plugins/install'
@@ -146,6 +146,7 @@ app.whenReady().then(async () => {
     runCall: runTaskCall,
     runAsk: runTask,
     intoChat: taskSaid,
+    intoCentral: said,
     budgetBlock: async (at) => {
       const limit = budget()
       const message = overBudget(await spentToday(dayOf(at), 'task'), limit)
