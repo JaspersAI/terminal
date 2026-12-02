@@ -112,8 +112,8 @@ export const ONBOARDING_QUESTIONS: readonly OnboardingQuestion[] = [
     choices: [
       {
         id: 'filings-screen',
-        label: 'Qualitative Screens & Cited Filings',
-        detail: 'Plain-English filing screens and verified SEC quotes',
+        label: 'Research Agents & Cited Filings',
+        detail: 'Deep SEC filing research and verified SEC quotes',
       },
       {
         id: 'charts-browser',
