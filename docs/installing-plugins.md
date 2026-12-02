@@ -15,7 +15,7 @@ The app downloads and unpacks the archive, refusing anything that could land out
 
 Once installed, the plugin lands in `~/Jaspers/plugins/<id>` and loads like any other. The app checks installed plugins for newer versions on Jaspers Hub and GitHub and alerts you when an update is available. Pick it in Settings > Plugins to see where it came from, with **Update** (from Hub, a repo, or a link; every new version asks again) and **Remove** (the folder goes to the Trash and its keys are deleted; its own files in `~/Jaspers/<id>` stay). The app never overwrites or removes a folder you put in `~/Jaspers/plugins` yourself.
 
-You can also ask the assistant: "install github.com/owner/repo", or "install jaspers/screener-mcp" for one Jaspers Hub lists. It goes through the same download and checks, then asks you in the conversation, with the plugin's name, version, where it came from, and the archive's SHA-256. Nothing of it runs until you press **Install**; **Cancel**, closing the question, or stopping the run means no. A scheduled task's run cannot install anything.
+You can also ask the assistant: "install github.com/owner/repo", or "install jaspers/agents" for one Jaspers Hub lists. It goes through the same download and checks, then asks you in the conversation, with the plugin's name, version, where it came from, and the archive's SHA-256. Nothing of it runs until you press **Install**; **Cancel**, closing the question, or stopping the run means no. A scheduled task's run cannot install anything.
 
 ## From Jaspers Hub
 
@@ -23,6 +23,6 @@ The directory, in setup's last step and in Settings > Plugins, lists what Jasper
 
 An install from Hub downloads the version Hub shows and refuses it, before anything is unpacked, unless its SHA-256 is the one Hub sent with it. Its `package.json` has to name the item and the version Hub served. The question then also says who published it, whether Hub reviewed this version, and links its page on Hub. An entry in the directory reads **Update** when the plugin of its name was installed from that very item and Hub shows another version.
 
-Signing in with Jaspers during setup installs the Jaspers Screener and the Research Agents from Hub without asking, one after the other, since the sign-in says they come with it. It does so only for those two (`jaspers/screener-mcp` and `jaspers/agents`), each only as Jaspers' own, in a version Hub reviewed, with the hash Hub sent, and only when no plugin of its name is installed yet, from Hub or anywhere else. A failure is a notice that names the plugin, which then installs from the list like any other, and the other one still installs. Signing in later, from Settings, installs nothing.
+Signing in with Jaspers during setup installs the Research Agents plugin from Hub without asking, since the sign-in says it comes with it. It does so only for `jaspers/agents`, only as Jaspers' own, in a version Hub reviewed, with the hash Hub sent, and only when no plugin of its name is installed yet, from Hub or anywhere else. A failure is a notice that names the plugin, which then installs from the list like any other. Signing in later, from Settings, installs nothing.
 
 Jaspers' own plugins are on Hub as `jaspers`, and each also installs from its GitHub repo (see [Plugins on Jaspers Hub](../README.md#plugins-on-jaspers-hub)).

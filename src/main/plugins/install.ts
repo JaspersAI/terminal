@@ -22,7 +22,7 @@ import { getState, update } from '../state'
 // says Install; after that, the folder moves into the user's plugins and the watcher builds it like
 // any other. The Settings pane and onboarding's Plugins step start this over the three IPC calls
 // below; the assistant's install_plugin tool starts it from a link and asks the user before confirming.
-// Unasked: what a Jaspers sign-up comes with, the Screener and Research, the items default-install.ts
+// Unasked: what a Jaspers sign-up comes with, the Research Agents, the item default-install.ts
 // allows, which only the sign-in during setup starts. No tool reaches that unasked path.
 
 /** The install the prompt is asking about, under its token. */

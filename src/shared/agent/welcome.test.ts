@@ -100,16 +100,18 @@ test('buildOnboardingProfile tailors memory, Hub plugin suggestions, and starter
       workflows: ['filings-screen'],
       focusText: 'NVDA, TSM, semis',
     },
-    { signedIn: true, installedPlugins: ['screener-mcp', 'agents'] },
+    { signedIn: true, installedPlugins: ['agents'] },
   )
   assert.equal(equityProfile.answered, true)
   assert.deepEqual(equityProfile.tickers, ['NVDA', 'TSM'])
   assert.match(equityProfile.headline, /Fundamental & Equities/)
   assert.ok(equityProfile.memory !== null)
   assert.equal(checkMemory(equityProfile.memory.name, equityProfile.memory.about, equityProfile.memory.body), null)
-  // Since screener-mcp and agents are already installed, uninstalled top matches surface first.
+  // Since agents is already installed, uninstalled top matches surface first, and screener-mcp is not recommended.
   assert.ok(equityProfile.plugins.some((p) => p.name === 'sec'))
   assert.ok(equityProfile.plugins.some((p) => p.name === 'yfinance'))
+  assert.ok(!equityProfile.plugins.some((p) => p.name === 'screener-mcp'))
+  assert.ok(!equityProfile.rooms.some((r) => r.preferredPlugins.includes('screener-mcp')))
   assert.equal(equityProfile.rooms.length, 3)
   assert.equal(equityProfile.rooms[0]?.id, 'filing-deep-dive')
   assert.match(equityProfile.rooms[0]?.title ?? '', /NVDA/)

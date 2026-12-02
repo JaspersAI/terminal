@@ -49,7 +49,7 @@ Every data source in Jaspers Terminal is either a [Model Context Protocol (MCP)]
 - **Built-in views:** Sortable **Table**, **Chart** (line, area, bar, horizontal bar, scatter, pie, candlestick, heatmap), and **Metric** views render any source or SQL query without a custom React component.
 - **MCP Apps (`ui://`):** MCP servers that provide `text/html;profile=mcp-app` resources render inside sandboxed grid tiles on the `jaspers-app://` scheme.
 - **Source citations:** Sources that return structured `citations` allow the assistant to reference passages (`[^id]`) with the source's quote and URL.
-- **Jaspers Hub:** Plugins and skills are listed and reviewed at [hub.jsprai.com](https://hub.jsprai.com). Jaspers' hosted MCP plugins — **Jaspers Discover** (`jaspers/screener-mcp`), **the Research Agents** (`jaspers/agents`), and **Jaspers Research** (`jaspers/research`) — use the same public plugin API as third-party plugins. See [Connections and data](docs/connections-and-data.md) and [Installing plugins](docs/installing-plugins.md).
+- **Jaspers Hub:** Plugins and skills are listed and reviewed at [hub.jsprai.com](https://hub.jsprai.com). Jaspers' hosted MCP plugins — **the Research Agents** (`jaspers/agents`) and **Jaspers Research** (`jaspers/research`) — use the same public plugin API as third-party plugins. See [Connections and data](docs/connections-and-data.md) and [Installing plugins](docs/installing-plugins.md).
 
 ### 3. TypeScript Runtime & SDK (`@jaspers-ai/sdk`)
 
@@ -155,7 +155,7 @@ npm run dev
 
 ### Option B: Jaspers One or Cloud Providers
 
-- **Jaspers One (Sign in with Jaspers):** Choose **Jaspers One** during setup; browser sign-in configures the language model (Google Gemini on Vertex AI: `gemini-3.8-flash` and `gemini-4-argon`), voice transcription (Google Cloud Speech-to-Text: `chirp_3`), and web search, and installs the **Jaspers Screener** (`jaspers/screener-mcp`) and **Jaspers Research** (`jaspers/research`) plugins from [Jaspers Hub](https://hub.jsprai.com).
+- **Jaspers One (Sign in with Jaspers):** Choose **Jaspers One** during setup; browser sign-in configures the language model (Google Gemini on Vertex AI: `gemini-3.8-flash` and `gemini-4-argon`), voice transcription (Google Cloud Speech-to-Text: `chirp_3`), and web search, and installs **the Research Agents** (`jaspers/agents`) plugin from [Jaspers Hub](https://hub.jsprai.com).
 - **Direct cloud keys:** Choose **Enter LLM API** during setup to select **Anthropic** (`claude-opus-5`), **Amazon Bedrock** (`https://bedrock-mantle.<region>.api.aws/anthropic`, default `anthropic.claude-opus-4-8`), **OpenAI** (`gpt-5.4`), **Google** (`gemini-3.8-flash`), or **xAI** (`grok-4.6`), plus optional voice (**ElevenLabs**, **OpenAI**, **Deepgram**, **Cartesia**, or **Custom**) and web search (**Brave Search** or **Amazon Bedrock**).
 
 See [Getting started](docs/getting-started.md) for local model configuration, thinking and fast model routing, workspace model switching, per-room and per-task model pinning, multi-monitor setup, and [packaging](docs/getting-started.md#packaging).
@@ -203,7 +203,7 @@ See [Writing a plugin](docs/writing-a-plugin.md), the [SDK reference](docs/sdk-r
 
 [Jaspers Hub](https://hub.jsprai.com) lists reviewed plugins and skills. The Terminal ships with no bundled plugins: its directory during setup and in **Settings > Plugins** lists Hub's featured plugins first, then community plugins ordered by stars. The assistant searches the same directory before invoking the coding agent.
 
-**Jaspers Discover** (`jaspers/screener-mcp`), **the Research Agents** (`jaspers/agents`), and **Jaspers Research** (`jaspers/research`), along with ~30 official free and vendor plugins (`plugin-tradingview`, `plugin-fmp`, `plugin-earningscall`, `plugin-yfinance`, `plugin-markdown`, and others), are published on Hub under `jaspers` from public repositories at [github.com/JaspersAI](https://github.com/JaspersAI). Plugins and skills can be published from **Settings > Plugins** or **Settings > Skills**; each version is reviewed before listing. See [Publishing a plugin](docs/publishing-a-plugin.md).
+**The Research Agents** (`jaspers/agents`) and **Jaspers Research** (`jaspers/research`), along with ~30 official free and vendor plugins (`plugin-tradingview`, `plugin-fmp`, `plugin-earningscall`, `plugin-yfinance`, `plugin-markdown`, and others), are published on Hub under `jaspers` from public repositories at [github.com/JaspersAI](https://github.com/JaspersAI). Plugins and skills can be published from **Settings > Plugins** or **Settings > Skills**; each version is reviewed before listing. See [Publishing a plugin](docs/publishing-a-plugin.md).
 
 ## Documentation
 
