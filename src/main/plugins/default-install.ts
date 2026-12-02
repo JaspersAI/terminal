@@ -1,14 +1,14 @@
 import type { HubItemInfo } from '../../shared/hub/hub.ts'
 import type { Staged } from './install-stage.ts'
 
-// What a Jaspers sign-up comes with, the Jaspers Screener and the Research Agents: setup's Sign in with
-// Jaspers says they come with it, so once the sign-in lands, each is installed from Hub with no
-// second prompt. They are the installs nobody is asked about, so each is held to more than one that
-// is asked: only Jaspers' own, a version Hub reviewed, an archive with the hash Hub sent, and only
-// where no plugin of its id is installed from anywhere. They install one after the other in the
-// background and nothing waits on them; one that fails is a notice, and the other still installs.
-// What this reaches comes in through `deps` (install.ts hands it the app's), which is what lets a
-// test drive it.
+// What a Jaspers sign-up comes with, the Research Agents plugin: setup's Sign in with Jaspers says
+// it comes with it, so once the sign-in lands, it is installed from Hub with no second prompt. It
+// is the install nobody is asked about, so it is held to more than one that is asked: only Jaspers'
+// own, a version Hub reviewed, an archive with the hash Hub sent, and only where no plugin of its
+// id is installed from anywhere. Defaults install one after the other in the background and nothing
+// waits on them; one that fails is a notice, and any remaining default still installs. What this
+// reaches comes in through `deps` (install.ts hands it the app's), which is what lets a test drive
+// it.
 
 /** One plugin a Jaspers sign-up comes with: where it is on Hub, and what a notice calls it. */
 interface Default {
@@ -18,10 +18,7 @@ interface Default {
 }
 
 /** What a Jaspers sign-up comes with, in the order it installs. */
-const DEFAULTS: Default[] = [
-  { handle: 'jaspers', name: 'screener-mcp', called: 'The Jaspers Screener' },
-  { handle: 'jaspers', name: 'agents', called: 'The Research Agents' },
-]
+const DEFAULTS: Default[] = [{ handle: 'jaspers', name: 'agents', called: 'The Research Agents' }]
 const NOT_REVIEWED = 'its version on Hub is not reviewed.'
 
 export interface DefaultInstallDeps {

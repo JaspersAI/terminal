@@ -304,9 +304,9 @@ function StepForm({ index, onBack, onNext }: StepFormProps): ReactElement {
 
 /**
  * The Jaspers One path on the language model step: one press for the model, voice, web search, and
- * the Jaspers Screener and the Research Agents. Main sets the three providers up as the sign-in
- * lands and installs the two plugins in the background, so the step after it is Plugins; Back from
- * there lands here signed in, with the way on.
+ * the Research Agents plugin. Main sets the three providers up as the sign-in lands and installs
+ * the plugin in the background, so the step after it is Plugins; Back from there lands here signed
+ * in, with the way on.
  */
 function SignInWithJaspers({ onDone }: { onDone: () => void }): ReactElement {
   const jaspers = state.useAppState((s) => s.jaspers)
@@ -347,7 +347,7 @@ function SignInWithJaspers({ onDone }: { onDone: () => void }): ReactElement {
         Sign in with Jaspers
       </h3>
       <p className="mt-0.5 text-xs text-muted-foreground">
-        Models, voice, web search, and the Jaspers Screener and Research plugins, in one step. It opens your browser.
+        Models, voice, web search, and the Research Agents plugin, in one step. It opens your browser.
       </p>
       <div className="mt-3 flex flex-wrap items-center gap-3">
         {jaspers.signedIn ? (
@@ -384,7 +384,7 @@ function SignInWithJaspers({ onDone }: { onDone: () => void }): ReactElement {
 /**
  * The last step: the directory Settings > Plugins opens on, the same component, so a new user sees
  * what Jaspers Hub has before asking anything. Nothing installs until its Install is pressed, each
- * through the trust prompt as in Settings, but the two a Jaspers sign-up comes with, which the
+ * through the trust prompt as in Settings, except what a Jaspers sign-up comes with, which the
  * directory shows installing. Finish completes onboarding with whatever is in, and waits on nothing.
  */
 function PluginsStep({ index, onBack }: { index: number; onBack: () => void }): ReactElement {
@@ -424,7 +424,7 @@ function PluginsStep({ index, onBack }: { index: number; onBack: () => void }): 
           title="Plugins"
           blurb={
             usingJaspers
-              ? 'The Jaspers Screener and the Research Agents come with your Jaspers sign-in. Nothing else is installed until you press Install. Settings > Plugins keeps this list for later.'
+              ? 'The Research Agents plugin comes with your Jaspers sign-in. Nothing else is installed until you press Install. Settings > Plugins keeps this list for later.'
               : 'Nothing is installed until you press Install. Settings > Plugins keeps this list for later.'
           }
         />

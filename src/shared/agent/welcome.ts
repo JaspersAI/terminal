@@ -408,27 +408,6 @@ const PLUGIN_CATALOG: readonly CatalogPlugin[] = [
   },
   {
     handle: 'jaspers',
-    name: 'screener-mcp',
-    title: 'Jaspers Discover',
-    description: 'Quantitative + qualitative stock screener across ~7,100 SEC filers with cited filing quotes.',
-    auth: 'Jaspers One',
-    base: 3,
-    defaultWhy: 'Screens ~7,100 SEC filers quantitatively and answers qualitative filing criteria with quotes.',
-    reasons: {
-      'filings-screen': {
-        weight: 11,
-        why: 'Screens ~7,100 SEC filers by numbers and plain-English filing questions with quotes.',
-      },
-      fundamental: {
-        weight: 8,
-        why: 'Finds companies matching fundamental filters and qualitative 10-K/10-Q disclosures.',
-      },
-      quant: { weight: 7, why: 'Universe-wide fundamental screening across ~7,100 US registrants.' },
-      'us-equities': { weight: 7, why: 'Purpose-built discovery engine across the US public-company filing universe.' },
-    },
-  },
-  {
-    handle: 'jaspers',
     name: 'agents',
     title: 'Research Agents',
     description: 'Parallel SEC filing research analysts that investigate companies and answer with verified citations.',
@@ -719,13 +698,13 @@ function buildStarterRooms(tags: ReadonlySet<string>, tickers: readonly string[]
         summary: names
           ? `Builds a sortable peer valuation and operating table for ${names}.`
           : 'Builds a sortable peer valuation and operating table for the companies you name.',
-        brief: `Build a comparative screen and peer valuation table${names ? ` starting with ${names}` : ' for the companies the user names'}${focusClause}. If screener-mcp is installed and ready, drive screener-mcp/screener; otherwise fetch fundamentals via yfinance/sec (or web data) and render a sortable core/table comparing valuation, growth, and margins.`,
+        brief: `Build a comparative screen and peer valuation table${names ? ` starting with ${names}` : ' for the companies the user names'}${focusClause}. Fetch fundamentals via yfinance/sec (or web data) and render a sortable core/table comparing valuation, growth, and margins.`,
         systemPrompt:
           'Focus on clean, comparable metrics across companies. Normalize units clearly and store fetched rows cleanly so follow-up SQL queries over jaspers.db are effortless.',
         prompt: names
           ? `Create a peer comparison screen on the grid for ${names}${focusClause} with key valuation and operating metrics.`
           : `Ask me which companies to compare, then create a peer comparison screen on the grid${focusClause} with key valuation and operating metrics.`,
-        preferredPlugins: ['screener-mcp', 'yfinance', 'sec'],
+        preferredPlugins: ['yfinance', 'sec'],
       },
     },
     {
