@@ -40,6 +40,11 @@ test('onboarding questions highlight core terminal concepts across 3 skippable s
     assert.equal(question.choices.length, 4)
   }
   assert.ok(ONBOARDING_QUESTIONS[1]?.focusPlaceholder)
+  const workflows = ONBOARDING_QUESTIONS[2]!
+  assert.doesNotMatch(
+    [workflows.title, workflows.highlight, ...workflows.choices.flatMap((c) => [c.label, c.detail])].join(' '),
+    /\bscreen(?:er|s|ing)?\b/i,
+  )
 })
 
 test('parseWatchlistTickers extracts clean uppercase ticker symbols without matching macro acronyms or prose', () => {
