@@ -1624,3 +1624,18 @@ test('room-affiliated tasks show their room in workspace state, render per-room 
     ),
   )
 })
+
+test('orchestrator and room rules separate environment-only room setup from task execution without fabricating a research prompt', () => {
+  assert.match(ROUTER_RULES, /Clearly separate environment setup from task execution when calling create_room/i)
+  assert.match(ROUTER_RULES, /mode: "setup"/)
+  assert.match(ROUTER_RULES, /views: \["agents\/agents"\]/)
+  assert.match(ROUTER_RULES, /never fabricate a research prompt or kick off research on your own/i)
+  assert.match(ROUTER_RULES, /mode: "run"/)
+  for (const rules of [LOOP_RULES, loopRules(false)]) {
+    assert.match(rules, /agents\/agents/)
+    assert.match(
+      rules,
+      /without a specific research question or task from the user, place the view in its idle\/ready state \(leaving prompt empty/i,
+    )
+  }
+})

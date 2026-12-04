@@ -11,8 +11,12 @@ import {
   named,
   NO,
   notStarted,
+  parseRoomCreationMode,
+  preparedSummary,
   prepareRoomUpdate,
   resolveNewRoomPlacement,
+  resolveSetupViews,
+  setupPluginsInput,
   START,
   startInstructions,
   startQuestion,
@@ -26,6 +30,7 @@ import {
   createLoop,
   deleteLoop,
   detachTab,
+  placeChecked,
   reopenLoop,
   roomForLoop,
   settlePanel,
@@ -45,6 +50,7 @@ import {
 import { getGrid, gridSizeOf } from '../grid/grid'
 import { defaultRoomSize, windowScreenDimensions } from '../grid/windows'
 import { findRoomTab } from '../loops/loops'
+import { getView } from '../plugins/registry'
 import { getState, toPublic } from '../state'
 import { handOver, sendToLoop } from './loop'
 import { setUpLoop } from './setup'
@@ -269,20 +275,26 @@ function createRoomTool(context: ToolContext): Tool {
     name: 'create_room',
     handoff: true,
     description:
-      'Proposes and sets up a new room with a tile and an isolated agent of its own: for extensive, multi-step, repeatable, or lasting work that takes more than 3-6 seconds (including scraping web pages, audio, or files, downloading or processing files into ~/Jaspers/shell, multi-step shell workflows, or deep research), or anything that needs views on the grid. Give it one line saying what it is (desc), a refined, self-contained brief/systemPrompt for its agent saying what to do and what done looks like (always expanding rough, terse, or cross-room prompts and unpacking any context from other rooms first, since room agents are isolated), and optionally the model for the room; the installed plugins and skills it needs are chosen for it. The user is then asked whether to start it, shown desc, plugins, model, and the refined instructions, and nothing is made unless they press Start: do not ask that yourself, and when they say no or write something else the call says so. Once confirmed, the room is set up in a sandboxed frame and handed off to its agent with those refined instructions shown explicitly in the room and in Central: do not also do the work yourself. A round in which you only started or sent work ends your part: the user is told what these calls answered, and you write nothing more.',
+      'Proposes and sets up a new room with a tile and an isolated agent of its own. Clearly separate two cases with mode: (1) mode "setup" — when the user only asks to spin up, open, set up, or prep a room environment (such as a deep research room, screener room, or blank workspace) without giving a specific research question or task to execute yet, or says they will follow up with the task separately: creates the room and places its idle initial view(s) (e.g. agents/agents in its Ready state) with optional background context in systemPrompt, without inventing a task prompt or starting agent/research work; (2) mode "run" (default) — when the user gives a specific task, question, analysis, screen, or workflow to execute now (extensive, multi-step, repeatable, or lasting work taking > 3-6 seconds, or anything needing views on the grid): give it desc and a refined, self-contained brief/systemPrompt unpacking any cross-room context first. The user is asked whether to start or set it up when they did not explicitly ask for a new room, and nothing is made unless they confirm: do not ask that yourself. A round in which you only started, prepared, or sent work ends your part: the user is told what these calls answered, and you write nothing more.',
     parameters: {
       type: 'object',
       properties: {
         desc: { type: 'string', description: 'One line saying what the room is for.' },
+        mode: {
+          type: 'string',
+          enum: ['run', 'setup'],
+          description:
+            'Use "setup" when the user only asked to spin up, open, or prepare a room environment and will follow up with the task separately — creates the room and places its idle initial view(s) without inventing a prompt or kicking off research/agent work. Use "run" (default) when the user gave a specific task, research question, or action to execute now.',
+        },
         brief: {
           type: 'string',
           description:
-            "What its agent is to do, in words written for it. It says what it found in its own conversation, so ask it only for the views the user asked for (or no views when the work is a web-based private-startup or non-SEC profile, shell, file-download, or scraping task into ~/Jaspers/shell) — placing and driving a plugin's own view from the start (such as screener-mcp/screener for any stock screen, including ranked or top-N subsets, never a generic core/table in its place; core/team-chat for direct human-to-human teammate chat rooms; and research/room or agents/chat only for SEC-reporting public companies and SEC filings, never for human team chats, private startups, or general web searches, which use search_web and fetch_page), never unrequested chart views alongside a watchlist or table (where indicators belong as numeric columns), never one chart per symbol unless the user asked for separate charts, and never a note or a written summary on the grid.",
+            'Required when mode is "run"; omit or leave empty when mode is "setup" (never invent a research prompt or task in setup mode). In "run" mode, what its agent is to do, in words written for it. It says what it found in its own conversation, so ask it only for the views the user asked for (or no views when the work is a web-based private-startup or non-SEC profile, shell, file-download, or scraping task into ~/Jaspers/shell) — placing and driving a plugin\'s own view from the start (such as screener-mcp/screener for any stock screen, including ranked or top-N subsets, never a generic core/table in its place; core/team-chat for direct human-to-human teammate chat rooms; and agents/agents, agents/chat, or research/room only for SEC-reporting public companies and SEC filings, never for human team chats, private startups, or general web searches, which use search_web and fetch_page), never unrequested chart views alongside a watchlist or table (where indicators belong as numeric columns), never one chart per symbol unless the user asked for separate charts, and never a note or a written summary on the grid.',
         },
         systemPrompt: {
           type: 'string',
           description:
-            'Custom system prompt instructions for the room agent (role, methodology, constraints). Populates the room agent system prompt.',
+            'Custom system prompt instructions for the room agent (role, methodology, constraints, or background reference context carried over from another room in setup mode without triggering execution). Populates the room agent system prompt.',
         },
         model: {
           type: 'string',
@@ -307,6 +319,12 @@ function createRoomTool(context: ToolContext): Tool {
           description:
             'Optional list of installed plugin ids to equip the room with. Pass [] for web-based startup/non-SEC research, scraping, or shell tasks that use built-in search_web, fetch_page, or run_shell rather than an installed plugin.',
         },
+        views: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Optional list of installed view ids (such as ["agents/agents"], ["screener-mcp/screener"], or ["core/browser"]) to place idle inside the room when mode is "setup". When omitted in setup mode, any equipped plugin with a single placeable view is placed automatically in its idle/ready state. Pass [] in setup mode for a blank room with no view.',
+        },
         skills: {
           type: 'array',
           items: { type: 'string' },
@@ -322,13 +340,20 @@ function createRoomTool(context: ToolContext): Tool {
         ...placementProperties(gridSizeOf(context.workspaceId), defaultRoomSize(MAIN_WINDOW)),
         window: WINDOW,
       },
-      required: ['desc', 'brief'],
+      required: ['desc'],
     },
     async run(input, ran) {
       const { workspaceId } = ran
       const desc = asWords(input.desc, 'desc')
+      const mode = parseRoomCreationMode(input.mode)
       const brief = typeof input.brief === 'string' ? input.brief.trim() : ''
       const systemPrompt = typeof input.systemPrompt === 'string' ? input.systemPrompt.trim() : undefined
+      const message = optional(input.message, (value) => asWords(value, 'message'))
+      if (mode === 'run' && !brief && !message) {
+        throw new Error(
+          'brief must say something when mode is "run" (or pass mode: "setup" to prepare a ready room without running a task).',
+        )
+      }
       const model = checkModel(typeof input.model === 'string' ? input.model : null)
       const modelClass = isModelClass(input.modelClass) ? input.modelClass : undefined
       const effort = isRoutingEffort(input.effort) ? input.effort : undefined
@@ -369,17 +394,21 @@ function createRoomTool(context: ToolContext): Tool {
         shareDetailLabels = initialMembers.map((m) => shareMemberDetail(m, currentTeammates))
         shareShortLabels = initialMembers.map((m) => shareMemberName(m, currentTeammates))
       }
-      const message = optional(input.message, (value) => asWords(value, 'message'))
+      const rawViews = Array.isArray(input.views)
+        ? input.views.filter((x): x is string => typeof x === 'string')
+        : undefined
+      const rawPlugins = Array.isArray(input.plugins) ? input.plugins : undefined
+      const givenPlugins = setupPluginsInput(rawPlugins, rawViews, mode, toPublic(getState()).views)
       const { plugins, skills } = await setUpLoop(desc, systemPrompt ? `${brief}\n${systemPrompt}` : brief, ran, {
-        plugins: Array.isArray(input.plugins) ? input.plugins : undefined,
+        plugins: givenPlugins,
         skills: Array.isArray(input.skills) ? input.skills : undefined,
       })
       if (ran.task === undefined && (initialMembers.length > 0 || !asksForLoop(ran.asked, answeredIn(ran.runId)))) {
         const asked = await askUserFor(
-          startQuestion(desc, plugins, model, shareDetailLabels, { modelClass, effort }),
+          startQuestion(desc, plugins, model, shareDetailLabels, { modelClass, effort, mode }),
           [START, NO],
           ran.signal,
-          startInstructions(brief, systemPrompt, message),
+          mode === 'setup' ? startInstructions(brief, systemPrompt) : startInstructions(brief, systemPrompt, message),
           askedBy(ran.runId),
         )
         if (asked.answer !== null) noteAnswered(ran.runId, asked.answer)
@@ -401,6 +430,22 @@ function createRoomTool(context: ToolContext): Tool {
         },
         placement,
       )
+      if (mode === 'setup') {
+        const viewsToPlace = resolveSetupViews(rawViews, plugins, toPublic(getState()).views)
+        for (const viewId of viewsToPlace) {
+          const def = getView(viewId)
+          if (!def || !def.state.safeParse({}).success) continue
+          const placed = placeChecked(
+            workspaceId,
+            window,
+            { kind: 'view', view: viewId },
+            undefined,
+            viewsToPlace.length === 1 ? { size: 'full' } : {},
+            loop.id,
+          )
+          await settlePanel(workspaceId, placed.panel.id, ran.signal)
+        }
+      }
       // The room is made and the user said Start: its work begins whatever its sharing comes to, and
       // a share that failed is said with the room, not instead of it.
       const shared =
@@ -410,6 +455,7 @@ function createRoomTool(context: ToolContext): Tool {
               () => `shared with ${shareShortLabels.join(', ')}`,
               (err: unknown) => `not shared: ${(err instanceof Error ? err.message : String(err)).replace(/\.$/, '')}`,
             )
+      if (mode === 'setup') return preparedSummary(loop.id, shared)
       const written = handoffWritten({ message, brief, systemPrompt })
       return hand(ran, loop, written, handoffSummary('Started', loop.id, written, shared))
     },

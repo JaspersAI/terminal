@@ -50,6 +50,11 @@ import {
   editedInstructionsPrompt,
   handoffSummary,
   handoffWritten,
+  parseRoomCreationMode,
+  pluginsForViews,
+  preparedSummary,
+  resolveSetupViews,
+  setupPluginsInput,
   startInstructions,
   type Loop,
   type Loops,
@@ -1325,4 +1330,74 @@ test('startQuestion, prepareRoomUpdate, withLoopUpdated, and readLoops support m
   assert.equal(reloaded.list[0]?.effort, 'high')
   assert.equal(reloaded.list[0]?.lastResult, 'Margins expanded 180 bps.')
   assert.equal(reloaded.list[0]?.failures, 2)
+})
+
+test('room creation mode separates environment setup from task execution, resolves idle setup views, and recognizes qualified room requests', () => {
+  assert.equal(parseRoomCreationMode(undefined), 'run')
+  assert.equal(parseRoomCreationMode('run'), 'run')
+  assert.equal(parseRoomCreationMode('other'), 'run')
+  assert.equal(parseRoomCreationMode('setup'), 'setup')
+
+  const installed = {
+    'agents/agents': { id: 'agents/agents', plugin: 'agents' },
+    'screener-mcp/screener': { id: 'screener-mcp/screener', plugin: 'screener-mcp' },
+    'core/browser': { id: 'core/browser', plugin: null },
+    'core/note': { id: 'core/note', plugin: null },
+    'core/chat': { id: 'core/chat', plugin: null },
+    'multi/one': { id: 'multi/one', plugin: 'multi' },
+    'multi/two': { id: 'multi/two', plugin: 'multi' },
+  }
+
+  // Explicit setup views are honored, non-placeable views are rejected, and stale ids fall back to the plugin's sole view.
+  assert.deepEqual(resolveSetupViews(['agents/agents'], ['agents'], installed), ['agents/agents'])
+  assert.deepEqual(resolveSetupViews(['agents/chat'], [], installed), ['agents/agents'])
+  assert.deepEqual(resolveSetupViews(['core/note', 'core/chat', 'core/browser'], [], installed), ['core/browser'])
+  // Explicitly empty views array prepares a blank room without auto-placing plugin views.
+  assert.deepEqual(resolveSetupViews([], ['agents'], installed), [])
+  // Omitting views auto-places the sole placeable view of each equipped plugin, without guessing for multi-view plugins.
+  assert.deepEqual(resolveSetupViews(undefined, ['agents', 'multi'], installed), ['agents/agents'])
+
+  assert.deepEqual(pluginsForViews(['agents/agents'], installed), ['agents'])
+  assert.deepEqual(pluginsForViews(['agents/chat'], installed), ['agents'])
+  assert.deepEqual(pluginsForViews(['core/browser'], installed), [])
+
+  // setupPluginsInput infers plugins from views and avoids fallback LLM calls for built-in core views in setup mode.
+  assert.deepEqual(setupPluginsInput(undefined, ['agents/agents'], 'setup', installed), ['agents'])
+  assert.deepEqual(setupPluginsInput(['sec'], ['agents/agents'], 'setup', installed), ['sec', 'agents'])
+  assert.deepEqual(setupPluginsInput(undefined, ['core/browser'], 'setup', installed), [])
+  assert.equal(setupPluginsInput(undefined, undefined, 'setup', installed), undefined)
+  assert.deepEqual(setupPluginsInput([], undefined, 'setup', installed), [])
+
+  assert.equal(
+    startQuestion('Deep research room', ['agents'], null, [], { modelClass: 'main', effort: 'high', mode: 'setup' }),
+    'Set up a new room: Deep research room, with agents (main · high)?',
+  )
+  assert.equal(preparedSummary('f140'), 'Prepared room_140 — ready for your instructions.')
+  assert.equal(
+    preparedSummary('f140', 'shared with Alice'),
+    'Prepared room_140 (shared with Alice) — ready for your instructions.',
+  )
+
+  // Qualified room requests (such as "spin a deep research room") count as explicitly asking for a new room.
+  for (const prompt of [
+    'spin a deep research room',
+    'spin up a deep research room',
+    'set up a deep research room for me',
+    'prep a deep research room',
+    'open a research room',
+    'create a new screener room',
+    'in a new deep research room, analyze NVDA',
+    'new deep research room: NVDA',
+  ]) {
+    assert.equal(asksForLoop(prompt), true, prompt)
+  }
+  for (const prompt of [
+    'open a closed research room',
+    'open an existing research room',
+    'open the research room',
+    "don't spin up a deep research room",
+    'should I open a deep research room?',
+  ]) {
+    assert.equal(asksForLoop(prompt), false, prompt)
+  }
 })
