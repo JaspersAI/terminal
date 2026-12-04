@@ -245,6 +245,21 @@ test('a connection that needs a key tells the model to ask its plugin for it wit
   )
 })
 
+test('a connection flagged updateRequired tells the model an update is required', () => {
+  const retired: ConnectionInfo = {
+    ...READY,
+    status: 'error',
+    tools: [],
+    error: 'This endpoint is no longer reachable. Restart to update Jaspers to 0.14.16.',
+    updateRequired: true,
+  }
+  const lines = describeContext(tree(EMPTY_GRID, {}, {}, { 'jaspers/sec': retired }), WS, instructionsFor).split('\n')
+  assert.equal(
+    lines[2],
+    '- jaspers/sec: error (update required: This endpoint is no longer reachable. Restart to update Jaspers to 0.14.16.)',
+  )
+})
+
 test('nothing installed, nothing said: the blocks are left out rather than left empty', () => {
   const lines = describeContext(tree(EMPTY_GRID), WS, instructionsFor).split('\n')
   assert.equal(lines.filter((l) => l.startsWith('Sources') || l.startsWith('Connections')).length, 0)

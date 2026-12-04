@@ -7,6 +7,7 @@ import {
   restartOffer,
   shouldAcceptFeedUpdate,
   shouldWithdrawReadyUpdate,
+  updateRequiredBanner,
   updatesAfter,
   type UpdateInfo,
 } from './updates.ts'
@@ -132,4 +133,83 @@ test('a rolled-back feed withdraws a staged update before quit and replaces a re
   assert.equal(readyRollback.status, 'ready')
   assert.equal(readyRollback.available, '0.14.14')
   assert.equal(restartOffer(readyRollback), 'Restart to update to 0.14.14')
+})
+
+test('updateRequiredBanner stays hidden until an errored connection requires an update and upgrades with update state', () => {
+  const plugins = {
+    research: { id: 'research', install: { updatable: true, available: null as string | null } },
+  }
+  assert.equal(
+    updateRequiredBanner({
+      connections: { 'research/jaspers': { id: 'research/jaspers', plugin: 'research', status: 'error' } },
+      plugins,
+      updates: idle,
+    }),
+    null,
+  )
+  assert.equal(
+    updateRequiredBanner({
+      connections: {
+        'research/jaspers': { id: 'research/jaspers', plugin: 'research', status: 'ready', updateRequired: true },
+      },
+      plugins,
+      updates: idle,
+    }),
+    null,
+  )
+
+  const blocked = {
+    'research/jaspers': { id: 'research/jaspers', plugin: 'research', status: 'error', updateRequired: true },
+  }
+
+  const checkBanner = updateRequiredBanner({ connections: blocked, plugins, updates: idle })
+  assert.ok(checkBanner)
+  assert.equal(checkBanner.appAction, 'check')
+  assert.equal(checkBanner.appActionLabel, 'Check for updates')
+  assert.equal(checkBanner.showPluginsAction, true)
+  assert.match(checkBanner.message, /research\/jaspers needs an update — its endpoint is no longer reachable/)
+
+  const downloading = updateRequiredBanner({
+    connections: blocked,
+    plugins,
+    updates: { ...idle, status: 'downloading', available: '0.14.16' },
+  })
+  assert.ok(downloading)
+  assert.equal(downloading.appAction, null)
+  assert.match(downloading.message, /Downloading Jaspers 0\.14\.16/)
+
+  const readyBanner = updateRequiredBanner({
+    connections: blocked,
+    plugins,
+    updates: { ...idle, status: 'ready', available: '0.14.16' },
+  })
+  assert.ok(readyBanner)
+  assert.equal(readyBanner.appAction, 'restart')
+  assert.equal(readyBanner.appActionLabel, 'Restart to update to 0.14.16')
+  assert.notEqual(readyBanner.key, checkBanner.key)
+
+  const pluginBanner = updateRequiredBanner({
+    connections: blocked,
+    plugins: { research: { id: 'research', install: { updatable: true, available: '2.0.0' } } },
+    updates: { ...idle, supported: false },
+  })
+  assert.ok(pluginBanner)
+  assert.equal(pluginBanner.appAction, null)
+  assert.equal(pluginBanner.showPluginsAction, true)
+  assert.match(pluginBanner.message, /Update the research plugin to 2\.0\.0 in Settings > Plugins/)
+
+  // Multiple blocked connections use plural phrasing.
+  const multi = updateRequiredBanner({
+    connections: {
+      'research/jaspers': { id: 'research/jaspers', plugin: 'research', status: 'error', updateRequired: true },
+      'screener/mcp': { id: 'screener/mcp', plugin: 'screener', status: 'error', updateRequired: true },
+    },
+    plugins,
+    updates: { ...idle, status: 'ready', available: '0.14.16' },
+  })
+  assert.ok(multi)
+  assert.match(
+    multi.message,
+    /research\/jaspers and screener\/mcp need an update — their endpoints are no longer reachable/,
+  )
 })

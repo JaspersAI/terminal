@@ -573,6 +573,7 @@ function connectionFix(c: ConnectionInfo): string {
   if (c.status === 'needs-sign-in') return ' (the user signs in with Jaspers in Settings)'
   if (c.status === 'needs-secret')
     return ` (needs a key: ask the user with set_secret { plugin: "${c.plugin}", key: "${c.missing[0] ?? 'token'}" })`
+  if (c.updateRequired) return ` (update required: ${c.error ?? 'update Jaspers Terminal or the plugin'})`
   return c.error ? ` (${c.error})` : ''
 }
 

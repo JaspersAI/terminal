@@ -20,6 +20,8 @@ import {
   type ToolApp,
 } from '../../shared/plugins/apps'
 import {
+  connectionFailureDecision,
+  httpStatusOf,
   isStaleHttpSession,
   offeredTools,
   offersTool,
@@ -31,6 +33,8 @@ import {
 } from '../../shared/plugins/connections'
 import { messageOf } from '../../shared/rpc'
 import type { ConnectionInfo, ConnectionTool } from '../../shared/state'
+import { addNotice } from '../app/notices'
+import { checkForUpdates } from '../app/updates'
 import { connectionsOf, getConnection, missingOf, secretValues, setInfo, statusFor } from './connections'
 import { oauthProvider } from './oauth'
 import { refreshOnce, streamableHttpFetch, type StreamableHttpOptions } from './oauth-refresh'
@@ -76,6 +80,8 @@ const RETRY_MS = [15_000, 30_000, 60_000, 120_000, 300_000]
 const retries = new Map<string, NodeJS.Timeout>()
 const pendingRetries = new Map<string, number>()
 const failedAt = new Map<string, number>()
+/** Connections that have already posted an update-required notice this session, so reconnect attempts do not spam notices. */
+const notifiedUpdateRequired = new Set<string>()
 let wakeGrace: NodeJS.Timeout | null = null
 let sleeping = false
 /** The fetch of every OAuth connection of its own. One, so a refresh under way is found by whichever client asks: the one just built, or one still finishing a call. */
@@ -176,18 +182,19 @@ async function connectOne(id: string, retry = 0): Promise<void> {
   const resolved = resolveSecrets(spec, values)
   if (status !== 'connecting' || 'missing' in resolved) {
     failedAt.delete(id)
-    setInfo(id, { status, error: null, tools: [], instructions: null, missing })
+    setInfo(id, { status, error: null, tools: [], instructions: null, missing, updateRequired: undefined })
     return
   }
   if (shouldPublishConnecting(getState().connections[id]?.status, retry)) {
-    setInfo(id, { status: 'connecting', error: null, missing })
+    setInfo(id, { status: 'connecting', error: null, missing, updateRequired: undefined })
   }
   let viaJaspers: boolean
   try {
     viaJaspers = spec.auth === 'oauth' && (await signsInThroughJaspers(resolved.connection.url!))
   } catch (err) {
     // The server could not say whose sign-in it takes: down, or out of reach. A connection that failed.
-    if (attempts.get(id) === attempt) failed(id, redact(messageOf(err), values), retry)
+    if (attempts.get(id) === attempt)
+      failed(id, err, redact(messageOf(err), values), retry, resolved.connection, plugin)
     return
   }
   if (attempts.get(id) !== attempt) return
@@ -195,7 +202,7 @@ async function connectOne(id: string, retry = 0): Promise<void> {
   const waiting = waitingOn(id, spec, viaJaspers, savedToken)
   if (waiting) {
     failedAt.delete(id)
-    setInfo(id, { status: waiting, error: null, tools: [], instructions: null })
+    setInfo(id, { status: waiting, error: null, tools: [], instructions: null, updateRequired: undefined })
     return
   }
   const client: Client = new Client(CLIENT, {
@@ -246,11 +253,13 @@ async function connectOne(id: string, retry = 0): Promise<void> {
     if (!deferredSubscription) listedTools.set(id, listed)
     clients.set(id, { client, transport, tools: all, viaJaspers, deferredSubscription })
     failedAt.delete(id)
+    notifiedUpdateRequired.delete(id)
     setInfo(id, {
       status: 'ready',
       error: null,
       tools: tree,
       instructions,
+      updateRequired: undefined,
     })
     if (!deferredSubscription) enrichDeferredSiblings(id, plugin, listed, instructions)
   } catch (err) {
@@ -260,22 +269,61 @@ async function connectOne(id: string, retry = 0): Promise<void> {
     const unauthorized = err instanceof UnauthorizedError || /401|unauthoriz/i.test(message)
     if (err instanceof SignedOutError) {
       failedAt.delete(id)
-      setInfo(id, { status: 'needs-sign-in', error: null, tools: [] })
+      setInfo(id, { status: 'needs-sign-in', error: null, tools: [], updateRequired: undefined })
     } else if (spec.auth === 'oauth' && !viaJaspers && unauthorized) {
       failedAt.delete(id)
-      setInfo(id, { status: 'needs-auth', error: null, tools: [] })
+      setInfo(id, { status: 'needs-auth', error: null, tools: [], updateRequired: undefined })
     }
     // The account's standing at the server, in the server's words, which no retry changes: Reconnect once it has.
     else if (err instanceof RefusedError) {
       failedAt.delete(id)
-      setInfo(id, { status: 'error', error: message, tools: [] })
-    } else failed(id, message, retry)
+      setInfo(id, { status: 'error', error: message, tools: [], updateRequired: undefined })
+    } else failed(id, err, message, retry, resolved.connection, plugin)
   }
 }
 
-/** A connection that failed in a way that may pass: said, and tried again on its own, each time after a longer wait. */
-function failed(id: string, message: string, retry: number): void {
-  setInfo(id, { status: 'error', error: message, tools: [] })
+/**
+ * A connection that failed: transient failures back off and retry on their own, while retired or
+ * persistently unreachable endpoints stop background retries and prompt the user to update.
+ */
+function failed(
+  id: string,
+  err: unknown,
+  message: string,
+  retry: number,
+  connection: Connection,
+  plugin: string,
+): void {
+  const state = getState()
+  const decision = connectionFailureDecision({
+    url: connection.url,
+    plugin,
+    message,
+    statusCode: httpStatusOf(err, message),
+    retry,
+    maxRetries: RETRY_MS.length,
+    appUpdateAvailable: state.updates.available,
+    appUpdateReady: state.updates.status === 'ready',
+    pluginUpdateAvailable: state.plugins[plugin]?.install?.available ?? null,
+  })
+  setInfo(id, {
+    status: 'error',
+    error: decision.message,
+    tools: [],
+    updateRequired: decision.updateRequired ? true : undefined,
+  })
+  if (!decision.retry) {
+    failedAt.delete(id)
+    pendingRetries.delete(id)
+    if (decision.updateRequired && !notifiedUpdateRequired.has(id)) {
+      notifiedUpdateRequired.add(id)
+      addNotice('updates', `${id}: ${decision.message}`)
+      if (state.updates.supported && (state.updates.status === 'idle' || state.updates.status === 'failed')) {
+        void checkForUpdates().catch(() => undefined)
+      }
+    }
+    return
+  }
   failedAt.set(id, Date.now())
   pendingRetries.set(id, retry + 1)
   if (sleeping || wakeGrace) return
@@ -474,6 +522,7 @@ export async function disconnect(id: string): Promise<void> {
 export async function forget(id: string): Promise<void> {
   connecting.delete(id)
   failedAt.delete(id)
+  notifiedUpdateRequired.delete(id)
   attempts.set(id, (attempts.get(id) ?? 0) + 1)
   await disconnect(id)
 }
@@ -482,6 +531,7 @@ export async function forget(id: string): Promise<void> {
 export function closeAll(): void {
   connecting.clear()
   failedAt.clear()
+  notifiedUpdateRequired.clear()
   listedTools.clear()
   if (wakeGrace) clearTimeout(wakeGrace)
   wakeGrace = null
@@ -694,6 +744,11 @@ function waits(status: ConnectionInfo['status'] | undefined): boolean {
 /** Why a connection has no client to call, and what would give it one. */
 function unavailable(id: string): Error {
   const info = getState().connections[id]
+  if (info?.updateRequired) {
+    return new Error(
+      `connection_unavailable: ${id} requires an update — ${info.error ?? 'update Jaspers Terminal or the plugin and reconnect.'}`,
+    )
+  }
   const status = info?.status ?? 'unknown'
   const fix =
     info && status === 'needs-secret'

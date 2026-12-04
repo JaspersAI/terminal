@@ -45,6 +45,7 @@ export interface ConnectionSummary {
   internal: boolean
   missing: string[]
   instructions: string | null
+  updateRequired?: boolean
 }
 
 /** One panel in the `panels` listing: enough to pick one, not its contents. */
@@ -230,6 +231,7 @@ function connectionSummary(c: ConnectionInfo): ConnectionSummary {
     internal: c.internal,
     missing: c.missing,
     instructions: c.internal ? null : c.instructions,
+    ...(c.updateRequired ? { updateRequired: true } : {}),
   }
 }
 

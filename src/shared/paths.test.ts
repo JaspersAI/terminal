@@ -298,6 +298,17 @@ test('the listings are the panels of the workspace and everything installed', ()
   assert.deepEqual(Object.keys(read('views') as Record<string, unknown>), ['core/note'])
   assert.deepEqual(Object.keys(read('sources') as Record<string, unknown>), ['core/mcp'])
   assert.equal((read('connections') as Record<string, { status: string }>)['jaspers/sec']!.status, 'ready')
+  const retiredState = fixture()
+  retiredState.connections['jaspers/sec'] = {
+    ...retiredState.connections['jaspers/sec']!,
+    status: 'error',
+    error: 'This endpoint is no longer reachable.',
+    updateRequired: true,
+  }
+  assert.equal(
+    (readPath(retiredState, WS, parsePath('connections/jaspers/sec')) as { updateRequired?: boolean }).updateRequired,
+    true,
+  )
   assert.equal((read('plugins') as Record<string, { version: number }>)['hello']!.version, 1)
   assert.deepEqual(read('skills'), [
     {
