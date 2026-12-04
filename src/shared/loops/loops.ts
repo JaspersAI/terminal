@@ -196,6 +196,102 @@ export function startInstructions(
 }
 
 /**
+ * Whether `create_room` immediately runs a task in the new room (`run`, default) or only prepares
+ * the room environment and its idle initial view(s) (`setup`) for the user to follow up separately.
+ */
+export type RoomCreationMode = 'run' | 'setup'
+
+/** Parses `create_room`'s optional `mode` parameter, defaulting to `'run'`. */
+export function parseRoomCreationMode(value: unknown): RoomCreationMode {
+  return value === 'setup' ? 'setup' : 'run'
+}
+
+/** Minimal installed view shape needed to resolve idle setup views and their owning plugins. */
+export interface InstalledViewRef {
+  id: string
+  plugin: string | null
+}
+
+function singlePluginView(pluginId: string, installed: Record<string, InstalledViewRef>): string | undefined {
+  const matches = Object.values(installed).filter((v) => v.plugin === pluginId && notPlaced(v.id) === null)
+  return matches.length === 1 ? matches[0]!.id : undefined
+}
+
+/**
+ * Resolves the idle initial view ids to place directly inside a newly prepared (`mode: 'setup'`)
+ * room. Honors an explicit `requested` list (including `[]` for no views), falling back from a
+ * stale view id (such as `agents/chat`) to its installed plugin's sole placeable view (such as
+ * `agents/agents`), and rejecting non-placeable views (`core/note`, `core/chat`). When `requested`
+ * is omitted, places the sole placeable view of each equipped plugin that has exactly one.
+ */
+export function resolveSetupViews(
+  requested: readonly string[] | undefined,
+  plugins: readonly string[],
+  installed: Record<string, InstalledViewRef>,
+): string[] {
+  const out: string[] = []
+  const add = (id: string): void => {
+    if (!out.includes(id)) out.push(id)
+  }
+  if (requested !== undefined) {
+    for (const raw of requested) {
+      const id = raw.trim()
+      if (!id) continue
+      if (id in installed && notPlaced(id) === null) {
+        add(id)
+        continue
+      }
+      const plugin = viewPlugin(id)
+      if (!plugin) continue
+      const fallback = singlePluginView(plugin, installed)
+      if (fallback) add(fallback)
+    }
+    return out
+  }
+  for (const pluginId of plugins) {
+    const only = singlePluginView(pluginId, installed)
+    if (only) add(only)
+  }
+  return out
+}
+
+/** Returns the installed plugin ids implied by explicitly requested setup views. */
+export function pluginsForViews(
+  requested: readonly string[] | undefined,
+  installed: Record<string, InstalledViewRef>,
+): string[] {
+  if (!requested || requested.length === 0) return []
+  const resolved = resolveSetupViews(requested, [], installed)
+  const out: string[] = []
+  for (const viewId of resolved) {
+    const plugin = installed[viewId]?.plugin
+    if (plugin && !out.includes(plugin)) out.push(plugin)
+  }
+  return out
+}
+
+/**
+ * Resolves the `plugins` input handed to `setUpLoop` from Central's explicit `plugins` and `views`
+ * arguments. In `setup` mode, requesting only built-in (`core/*`) views with `plugins` omitted
+ * resolves directly to `[]` rather than running the fallback plugin-picker LLM.
+ */
+export function setupPluginsInput(
+  rawPlugins: unknown[] | undefined,
+  rawViews: readonly string[] | undefined,
+  mode: RoomCreationMode,
+  installed: Record<string, InstalledViewRef>,
+): unknown[] | undefined {
+  const inferred = pluginsForViews(rawViews, installed)
+  if (rawPlugins !== undefined) return [...rawPlugins, ...inferred]
+  if (inferred.length > 0) return inferred
+  if (mode === 'setup' && rawViews !== undefined && rawViews.length > 0) {
+    const resolved = resolveSetupViews(rawViews, [], installed)
+    if (resolved.length > 0) return []
+  }
+  return undefined
+}
+
+/**
  * Formats the tool return string for `create_room` (`Started`) and `update_room` (`Sent to`),
  * including the refined instructions passed on to the room when present.
  */
@@ -208,6 +304,12 @@ export function handoffSummary(
   const trimmed = typeof instructions === 'string' ? instructions.trim() : ''
   const room = aside ? `${loopName(loopId)} (${aside})` : loopName(loopId)
   return trimmed ? `${prefix} ${room}:\n${trimmed}` : `${prefix} ${room}.`
+}
+
+/** Formats the tool return string for a room created in `mode: 'setup'` (idle environment, no task started). */
+export function preparedSummary(loopId: string, aside?: string): string {
+  const room = aside ? `${loopName(loopId)} (${aside})` : loopName(loopId)
+  return `Prepared ${room} — ready for your instructions.`
 }
 
 /**
@@ -1176,7 +1278,7 @@ export function startQuestion(
   plugins: readonly string[],
   model?: string | null,
   sharedWith?: readonly string[],
-  routing?: { modelClass?: ModelClass | null; effort?: RoutingEffort | null },
+  routing?: { modelClass?: ModelClass | null; effort?: RoutingEffort | null; mode?: RoomCreationMode },
 ): string {
   const what = desc.slice(0, DESC_MAX)
   const withPlugins = plugins.length > 0 ? `, with ${plugins.join(', ')}` : ''
@@ -1186,7 +1288,8 @@ export function startQuestion(
       ? ` (${formatRoutingLabel(routing.modelClass, routing.effort)})`
       : ''
   const withPeople = sharedWith && sharedWith.length > 0 ? `, shared with ${sharedWith.join(', ')}` : ''
-  return `Start a new room for this: ${what}${withPlugins}${tierLabel}${withPeople}?`
+  const opening = routing?.mode === 'setup' ? 'Set up a new room' : 'Start a new room for this'
+  return `${opening}: ${what}${withPlugins}${tierLabel}${withPeople}?`
 }
 
 /**
@@ -1196,7 +1299,7 @@ export function startQuestion(
  * or asks which place to use still asks.
  */
 const START_LOOP_CLAUSE =
-  /\b(?:(?:spin(?:\s+up)?|start|create|open|make|add|launch|build|set\s+up|run)\s+(?:a|an|new|another|a\s+new|one\s+more|(?:a\s+)?separate|(?:a\s+)?fresh|(?:a\s+)?second)\s+(?:room|loop)|(?:in|on|as|into|with)\s+(?:a\s+new|another|a\s+separate|a\s+fresh|a\s+second|one\s+more)\s+(?:room|loop))\b|^(?:a\s+)?(?:new|another|separate|fresh)\s+(?:room|loop)\s*(?:[:,;-]|\b(?:for|to|with|using|use|showing|show|that|where)\b)/i
+  /\b(?:(?:spin(?:\s+up)?|start|create|open|make|add|launch|build|set\s+up|prep(?:are)?|run)\s+(?:a|an|new|another|a\s+new|one\s+more|(?:a\s+)?separate|(?:a\s+)?fresh|(?:a\s+)?second)\s+(?:(?!(?:closed|existing|saved|previous|same|current|old|last|this|that|the)\b)[a-z0-9-]+\s+){0,3}(?:room|loop)|(?:in|on|as|into|with)\s+(?:a\s+new|another|a\s+separate|a\s+fresh|a\s+second|one\s+more)\s+(?:(?!(?:closed|existing|saved|previous|same|current|old|last|this|that|the)\b)[a-z0-9-]+\s+){0,3}(?:room|loop))\b|^(?:a\s+)?(?:new|another|separate|fresh)\s+(?:(?!(?:closed|existing|saved|previous|same|current|old|last|this|that|the)\b)[a-z0-9-]+\s+){0,3}(?:room|loop)\s*(?:[:,;-]|\b(?:for|to|with|using|use|showing|show|that|where)\b)/i
 const NEGATED_LOOP_CLAUSE =
   /\b(?:don'?t|do\s+not|doesn'?t|did\s+not|didn'?t|never|no|not|without|instead\s+of|rather\s+than|whether(?:\s+to)?|should\s+(?:i|we|you))\b/i
 
