@@ -54,6 +54,15 @@ interface OpenAiResponse {
 /** Models that answered only once `reasoning_effort` was left out, this session: asked without it from then on. */
 const withoutReasoningEffort = new Set<string>()
 
+/** Google's sentinel value that lets Gemini accept tool calls lacking a real thought_signature (e.g. after cross-model escalation). */
+export const SKIP_THOUGHT_SIGNATURE = 'skip_thought_signature_validator'
+
+/** How `openaiBody` fills Gemini `thought_signature` fallbacks on assistant tool calls. */
+export type ThoughtSignatureMode = 'missing' | 'replace'
+
+/** Endpoints (`providerId\nbaseUrl\nmodel`) that required Gemini `thought_signature` fallback this session. */
+const needsThoughtSignature = new Set<string>()
+
 /** Chat Completions `reasoning_effort` ladder (`low | medium | high`). */
 const CHAT_EFFORTS: Record<Effort, 'low' | 'medium' | 'high'> = {
   low: 'low',
@@ -78,7 +87,7 @@ export async function openai(
   if (signsIn(config.provider) && options.surface) headers['x-jaspers-surface'] = options.surface
 
   const url = `${config.baseUrl}/chat/completions`
-  const send = async (effort: Effort | undefined): Promise<Completion> => {
+  const send = async (effort: Effort | undefined, thoughtSignature?: ThoughtSignatureMode): Promise<Completion> => {
     const body = openaiBody(
       model,
       system,
@@ -87,6 +96,7 @@ export async function openai(
       options.maxTokens,
       options.loop === true && marksCache(config.provider),
       effort,
+      thoughtSignature,
     )
     if (streams(options, model)) {
       // Without asking, a streamed reply says nothing about what it cost; the last chunk then carries it.
@@ -138,17 +148,48 @@ export async function openai(
       await post<OpenAiResponse>(config, url, headers, JSON.stringify(body), options.timeoutMs, options.signal),
     )
   }
+
+  const endpointKey = `${config.provider.id}\n${config.baseUrl}\n${model}`
+  const initialThoughtSignature: ThoughtSignatureMode | undefined =
+    isGeminiTarget(config.provider.id, model) || needsThoughtSignature.has(endpointKey) ? 'missing' : undefined
+
+  const sendWithSignatureRecovery = async (effort: Effort | undefined): Promise<Completion> => {
+    let mode = initialThoughtSignature
+    try {
+      return await send(effort, mode)
+    } catch (err) {
+      if (!isThoughtSignatureError(err)) throw err
+      if (mode === undefined && hasUnsignedToolCall(history)) {
+        mode = 'missing'
+        try {
+          const reply = await send(effort, mode)
+          needsThoughtSignature.add(endpointKey)
+          return reply
+        } catch (retryErr) {
+          if (!isThoughtSignatureError(retryErr)) throw retryErr
+          err = retryErr
+        }
+      }
+      if (hasSignedToolCall(history)) {
+        const reply = await send(effort, 'replace')
+        needsThoughtSignature.add(endpointKey)
+        return reply
+      }
+      throw err
+    }
+  }
+
   const effort = options.effort && !withoutReasoningEffort.has(model) ? options.effort : undefined
   try {
-    return await send(effort)
+    return await sendWithSignatureRecovery(effort)
   } catch (err) {
     // A server that does not know the field, or a model that does not think, refuses the request for
     // it, each in words of its own: one names `reasoning_effort` back, Ollama says the model "does
     // not support thinking". So a 400 to a request that carried the effort is asked once more
     // without it, whatever it said, and the model is remembered only when that is answered: a
     // refusal about something else comes back the same, and is the answer.
-    if (!effort || !(err instanceof ProviderError) || err.status !== 400) throw err
-    const reply = await send(undefined)
+    if (!effort || !(err instanceof ProviderError) || err.status !== 400 || isThoughtSignatureError(err)) throw err
+    const reply = await sendWithSignatureRecovery(undefined)
     withoutReasoningEffort.add(model)
     return reply
   }
@@ -170,6 +211,7 @@ export function openaiBody(
   maxTokens: number | undefined,
   cache = false,
   effort?: Effort,
+  thoughtSignature?: ThoughtSignatureMode,
 ): Record<string, unknown> {
   const messages: unknown[] = [
     cache
@@ -200,11 +242,11 @@ export function openaiBody(
         content: turn.text || null,
       }
       if (turn.toolCalls.length) {
-        message.tool_calls = turn.toolCalls.map((c) => ({
+        message.tool_calls = turn.toolCalls.map((c, callIndex) => ({
           id: c.id,
           type: 'function',
           function: { name: c.name, arguments: JSON.stringify(c.input) },
-          ...extraOf(turn.raw, c.id),
+          ...extraOf(turn.raw, c.id, callIndex, thoughtSignature),
         }))
       }
       messages.push(message)
@@ -235,10 +277,104 @@ export function openaiBody(
   return body
 }
 
+function isGeminiTarget(providerId: string, model: string): boolean {
+  return providerId === 'google' || /(?:^|\/)gemini(?:[-.\s/]|$)/i.test(model.trim())
+}
+
+function isThoughtSignatureError(err: unknown): err is ProviderError {
+  return (
+    err instanceof ProviderError &&
+    (err.status === 400 || err.status === null) &&
+    /thought[_ ]?signature/i.test(err.message)
+  )
+}
+
+function hasThoughtSignature(extra: unknown): boolean {
+  return (
+    isRecord(extra) &&
+    isRecord(extra.google) &&
+    typeof extra.google.thought_signature === 'string' &&
+    extra.google.thought_signature.trim().length > 0
+  )
+}
+
+function withThoughtSignature(extra: unknown, signature: string): Record<string, unknown> {
+  const base = isRecord(extra) ? extra : {}
+  const google = isRecord(base.google) ? base.google : {}
+  return { ...base, google: { ...google, thought_signature: signature } }
+}
+
+function withoutThoughtSignature(extra: unknown): Record<string, unknown> | undefined {
+  if (!isRecord(extra)) return undefined
+  if (!isRecord(extra.google) || !('thought_signature' in extra.google)) return extra
+  const { thought_signature: _dropped, ...restGoogle } = extra.google
+  const next: Record<string, unknown> = { ...extra }
+  if (Object.keys(restGoogle).length > 0) next.google = restGoogle
+  else delete next.google
+  return Object.keys(next).length > 0 ? next : undefined
+}
+
+function mergeExtraContent(prev: unknown, next: unknown): unknown {
+  if (next === undefined || next === null) return prev
+  if (prev === undefined || prev === null) return next
+  if (!isRecord(prev) || !isRecord(next)) return next
+  const merged: Record<string, unknown> = { ...prev }
+  for (const [key, value] of Object.entries(next)) {
+    if (value === undefined || value === null) continue
+    if (key === 'google' && isRecord(prev.google) && isRecord(value)) {
+      const google: Record<string, unknown> = { ...prev.google }
+      for (const [gKey, gVal] of Object.entries(value)) {
+        if (gVal === undefined || gVal === null) continue
+        if (gKey === 'thought_signature' && typeof gVal === 'string' && !gVal.trim()) continue
+        google[gKey] = gVal
+      }
+      merged.google = google
+    } else {
+      merged[key] = value
+    }
+  }
+  return merged
+}
+
+function hasUnsignedToolCall(history: Turn[]): boolean {
+  return history.some((turn) => {
+    if (turn.role !== 'assistant' || turn.toolCalls.length === 0) return false
+    const first = turn.toolCalls[0]!
+    return !hasThoughtSignature(extraOf(turn.raw, first.id, 0).extra_content)
+  })
+}
+
+function hasSignedToolCall(history: Turn[]): boolean {
+  return history.some(
+    (turn) =>
+      turn.role === 'assistant' &&
+      turn.toolCalls.some((call, callIndex) =>
+        hasThoughtSignature(extraOf(turn.raw, call.id, callIndex).extra_content),
+      ),
+  )
+}
+
 /** What the provider hung on this call when it made it, to go back on it. The arguments are re-written from what was read, so they are always JSON. */
-function extraOf(raw: unknown[] | null, id: string): { extra_content?: unknown } {
-  const call = raw?.find((one) => isRecord(one) && one.id === id)
-  return isRecord(call) && call.extra_content !== undefined ? { extra_content: call.extra_content } : {}
+function extraOf(
+  raw: unknown[] | null,
+  id: string,
+  index: number,
+  thoughtSignature?: ThoughtSignatureMode,
+): { extra_content?: unknown } {
+  const call =
+    (id ? raw?.find((one) => isRecord(one) && one.id === id) : undefined) ??
+    (raw && isRecord(raw[index]) && (!id || !raw[index].id) ? raw[index] : undefined)
+  const existing =
+    isRecord(call) && call.extra_content !== undefined && call.extra_content !== null ? call.extra_content : undefined
+  if (thoughtSignature === 'replace') {
+    if (index === 0) return { extra_content: withThoughtSignature(existing, SKIP_THOUGHT_SIGNATURE) }
+    const cleaned = withoutThoughtSignature(existing)
+    return cleaned !== undefined ? { extra_content: cleaned } : {}
+  }
+  if (thoughtSignature === 'missing' && index === 0 && !hasThoughtSignature(existing)) {
+    return { extra_content: withThoughtSignature(existing, SKIP_THOUGHT_SIGNATURE) }
+  }
+  return existing !== undefined ? { extra_content: existing } : {}
 }
 
 /**
@@ -283,7 +419,7 @@ export function readOpenai(data: OpenAiResponse): Completion {
       ...(reasoning > 0 ? { reasoningTokens: reasoning } : {}),
     },
     ...(typeof data.model === 'string' && data.model ? { resolvedModel: data.model } : {}),
-    raw: calls.some((c) => c.extra_content !== undefined) ? calls : null,
+    raw: calls.some((c) => c.extra_content !== undefined && c.extra_content !== null) ? calls : null,
   }
 }
 
@@ -349,16 +485,25 @@ export function openaiStream(
       if (!Array.isArray(delta.tool_calls)) return
       for (const raw of delta.tool_calls) {
         if (!isRecord(raw)) continue
-        const index = typeof raw.index === 'number' ? raw.index : 0
+        const rawId = typeof raw.id === 'string' && raw.id ? raw.id : ''
+        let index: number
+        if (typeof raw.index === 'number') {
+          index = raw.index
+        } else if (rawId) {
+          const existing = [...calls.entries()].find(([, one]) => one.id === rawId)
+          index = existing ? existing[0] : calls.size
+        } else {
+          index = calls.size > 0 ? Math.max(...calls.keys()) : 0
+        }
         const call = calls.get(index) ?? { id: '', name: '', arguments: '' }
-        if (typeof raw.id === 'string' && raw.id) call.id = raw.id
+        if (rawId) call.id = rawId
         const fn = isRecord(raw.function) ? raw.function : {}
         if (typeof fn.name === 'string' && fn.name) {
           if (!call.name) onCall?.(fn.name)
           call.name = fn.name
         }
         if (typeof fn.arguments === 'string') call.arguments += fn.arguments
-        if (raw.extra_content !== undefined) call.extra = raw.extra_content
+        if (raw.extra_content !== undefined) call.extra = mergeExtraContent(call.extra, raw.extra_content)
         calls.set(index, call)
       }
       if (calls.size > 1) {

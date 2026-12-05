@@ -15,7 +15,7 @@ import {
   replyCap,
 } from './anthropic.ts'
 import { complete } from './llm.ts'
-import { openaiBody, openaiStream, readOpenai } from './openai.ts'
+import { openaiBody, openaiStream, readOpenai, SKIP_THOUGHT_SIGNATURE } from './openai.ts'
 import { readResponse, responsesBody, responsesStream } from './responses.ts'
 import { sent as asSent, WHOLE_MAX as ASIDE_WHOLE_MAX } from '../../shared/agent/aside.ts'
 
@@ -1542,5 +1542,313 @@ test('complete attaches x-jaspers-surface for Jaspers One and captures streamed 
     assert.ok((reply.ttftMs ?? -1) >= 0)
   } finally {
     server.close()
+  }
+})
+
+test('openaiStream preserves thought_signature across null/empty trailing chunks and separates unindexed tool calls', () => {
+  const reader = openaiStream()
+  reader.push({
+    choices: [
+      {
+        delta: {
+          tool_calls: [
+            {
+              index: 0,
+              id: 'call_1',
+              function: { name: 'get', arguments: '{"path":' },
+              extra_content: { google: { thought_signature: 'sig-keep' } },
+            },
+          ],
+        },
+      },
+    ],
+  })
+  reader.push({
+    choices: [
+      {
+        delta: {
+          tool_calls: [
+            { index: 0, function: { arguments: '"views"}' }, extra_content: null },
+            { index: 0, function: { arguments: '' }, extra_content: { google: { thought_signature: '' } } },
+          ],
+        },
+      },
+    ],
+  })
+  reader.push({
+    choices: [
+      {
+        delta: {
+          tool_calls: [{ id: 'call_2', function: { name: 'set', arguments: '{"a":1}' } }],
+        },
+        finish_reason: 'tool_calls',
+      },
+    ],
+  })
+  const parsed = readOpenai(reader.done())
+  assert.deepEqual(
+    parsed.toolCalls.map((c) => c.id),
+    ['call_1', 'call_2'],
+  )
+  assert.deepEqual(parsed.raw, [
+    {
+      id: 'call_1',
+      function: { name: 'get', arguments: '{"path":"views"}' },
+      extra_content: { google: { thought_signature: 'sig-keep' } },
+    },
+    {
+      id: 'call_2',
+      function: { name: 'set', arguments: '{"a":1}' },
+    },
+  ])
+})
+
+test('openaiBody applies Gemini thought_signature fallback only where needed and keeps parallel siblings unsigned', () => {
+  const unsignedHistory: Turn[] = [
+    { role: 'user', text: 'Draw levels.' },
+    {
+      role: 'assistant',
+      text: '',
+      toolCalls: [
+        { id: 'c1', name: 'get', input: { path: 'views' } },
+        { id: 'c2', name: 'set', input: { a: 1 } },
+      ],
+      raw: null,
+    },
+    {
+      role: 'tool',
+      results: [
+        { callId: 'c1', output: 'ok', isError: false },
+        { callId: 'c2', output: 'ok', isError: false },
+      ],
+    },
+  ]
+
+  // Plain non-Gemini serialization omits extra_content completely.
+  const plainCalls = (
+    openaiBody('gpt-4.1', 'S', unsignedHistory, [], undefined).messages as { tool_calls?: unknown[] }[]
+  )[2]!.tool_calls as Record<string, unknown>[]
+  assert.equal('extra_content' in plainCalls[0]!, false)
+  assert.equal('extra_content' in plainCalls[1]!, false)
+
+  // Missing-signature fallback signs only the first parallel call with Google's sentinel.
+  const fallbackCalls = (
+    openaiBody('gemini-4-argon', 'S', unsignedHistory, [], undefined, false, undefined, 'missing').messages as {
+      tool_calls?: unknown[]
+    }[]
+  )[2]!.tool_calls as Record<string, unknown>[]
+  assert.deepEqual(fallbackCalls[0]!.extra_content, { google: { thought_signature: SKIP_THOUGHT_SIGNATURE } })
+  assert.equal('extra_content' in fallbackCalls[1]!, false)
+
+  // Real signatures stay intact under 'missing' and are replaced only under 'replace'.
+  const signedHistory: Turn[] = [
+    { role: 'user', text: 'Draw levels.' },
+    {
+      role: 'assistant',
+      text: '',
+      toolCalls: [
+        { id: 'c1', name: 'get', input: { path: 'views' } },
+        { id: 'c2', name: 'set', input: { a: 1 } },
+      ],
+      raw: [
+        {
+          id: 'c1',
+          type: 'function',
+          function: { name: 'get', arguments: '{"path":"views"}' },
+          extra_content: { google: { thought_signature: 'real-sig' } },
+        },
+        {
+          id: 'c2',
+          type: 'function',
+          function: { name: 'set', arguments: '{"a":1}' },
+          extra_content: { google: { thought_signature: 'stale-sibling' } },
+        },
+      ],
+    },
+    {
+      role: 'tool',
+      results: [
+        { callId: 'c1', output: 'ok', isError: false },
+        { callId: 'c2', output: 'ok', isError: false },
+      ],
+    },
+  ]
+  const kept = (
+    openaiBody('gemini-4-argon', 'S', signedHistory, [], undefined, false, undefined, 'missing').messages as {
+      tool_calls?: unknown[]
+    }[]
+  )[2]!.tool_calls as Record<string, unknown>[]
+  assert.deepEqual(kept[0]!.extra_content, { google: { thought_signature: 'real-sig' } })
+
+  const replaced = (
+    openaiBody('gemini-4-argon', 'S', signedHistory, [], undefined, false, undefined, 'replace').messages as {
+      tool_calls?: unknown[]
+    }[]
+  )[2]!.tool_calls as Record<string, unknown>[]
+  assert.deepEqual(replaced[0]!.extra_content, { google: { thought_signature: SKIP_THOUGHT_SIGNATURE } })
+  assert.equal('extra_content' in replaced[1]!, false)
+})
+
+test('complete recovers from HTTP 400 missing thought_signature without dropping reasoning_effort and remembers the endpoint', async () => {
+  const missingSigError = [
+    {
+      error: {
+        code: 400,
+        message: 'Function call is missing a thought_signature in functionCall parts.',
+        status: 'INVALID_ARGUMENT',
+      },
+    },
+  ]
+  const served = await chatServer((body, res) => {
+    const messages =
+      (body.messages as Array<{
+        role?: string
+        tool_calls?: Array<{ extra_content?: { google?: { thought_signature?: string } } }>
+      }>) ?? []
+    const assistant = messages.find((m) => m.role === 'assistant')
+    const sig = assistant?.tool_calls?.[0]?.extra_content?.google?.thought_signature
+    if (assistant?.tool_calls?.length && !sig) return json(res, 400, missingSigError)
+    return json(res, 200, HI)
+  })
+  try {
+    const history: Turn[] = [
+      { role: 'user', text: 'Draw levels.' },
+      {
+        role: 'assistant',
+        text: '',
+        toolCalls: [{ id: 'c1', name: 'get', input: { path: 'views' } }],
+        raw: null,
+      },
+      { role: 'tool', results: [{ callId: 'c1', output: 'ok', isError: false }] },
+    ]
+    const config = {
+      provider: findProvider('llm', 'jaspers')!,
+      baseUrl: served.baseUrl,
+      model: 'main',
+      token: 'tok',
+      fetch,
+    }
+    const first = await complete(config, 'System', history, [GET], { effort: 'medium' })
+    assert.equal(first.text, 'Hi.')
+    // Retried once with skip_thought_signature_validator while preserving reasoning_effort.
+    assert.equal(served.bodies.length, 2)
+    assert.equal(served.bodies[0]!.reasoning_effort, 'medium')
+    assert.equal(served.bodies[1]!.reasoning_effort, 'medium')
+    const retryCalls = (served.bodies[1]!.messages as Array<{ tool_calls?: Array<{ extra_content?: unknown }> }>)[2]!
+      .tool_calls!
+    assert.deepEqual(retryCalls[0]!.extra_content, { google: { thought_signature: SKIP_THOUGHT_SIGNATURE } })
+
+    // Next round on the same endpoint sends the fallback proactively with zero 400 round-trip.
+    const second = await complete(config, 'System', history, [GET], { effort: 'medium' })
+    assert.equal(second.text, 'Hi.')
+    assert.equal(served.bodies.length, 3)
+  } finally {
+    served.close()
+  }
+})
+
+test('complete proactively fills missing thought_signature for Google Gemini and skips it for non-Gemini providers', async () => {
+  const served = await chatServer((_body, res) => json(res, 200, HI))
+  try {
+    const history: Turn[] = [
+      { role: 'user', text: 'Check views.' },
+      { role: 'assistant', text: '', toolCalls: [{ id: 'c1', name: 'get', input: { path: 'views' } }], raw: null },
+      { role: 'tool', results: [{ callId: 'c1', output: 'ok', isError: false }] },
+    ]
+    await complete(
+      {
+        provider: findProvider('llm', 'google')!,
+        baseUrl: served.baseUrl,
+        model: 'gemini-3.8-flash',
+        token: 'k',
+        fetch,
+      },
+      'System',
+      history,
+      [GET],
+    )
+    await complete(
+      {
+        provider: findProvider('llm', 'openrouter')!,
+        baseUrl: served.baseUrl,
+        model: 'anthropic/claude-opus-5.5',
+        token: 'k',
+        fetch,
+      },
+      'System',
+      history,
+      [GET],
+    )
+    const googleCall = (served.bodies[0]!.messages as Array<{ tool_calls?: Array<Record<string, unknown>> }>)[2]!
+      .tool_calls![0]!
+    const claudeCall = (served.bodies[1]!.messages as Array<{ tool_calls?: Array<Record<string, unknown>> }>)[2]!
+      .tool_calls![0]!
+    assert.deepEqual(googleCall.extra_content, { google: { thought_signature: SKIP_THOUGHT_SIGNATURE } })
+    assert.equal('extra_content' in claudeCall, false)
+  } finally {
+    served.close()
+  }
+})
+
+test('complete recovers from HTTP 400 invalid thought_signature by replacing rejected signatures with the bypass sentinel', async () => {
+  const invalidSigError = [
+    {
+      error: {
+        code: 400,
+        message: 'Invalid thought_signature in functionCall parts.',
+        status: 'INVALID_ARGUMENT',
+      },
+    },
+  ]
+  const served = await chatServer((body, res) => {
+    const messages =
+      (body.messages as Array<{
+        role?: string
+        tool_calls?: Array<{ extra_content?: { google?: { thought_signature?: string } } }>
+      }>) ?? []
+    const assistant = messages.find((m) => m.role === 'assistant')
+    const sig = assistant?.tool_calls?.[0]?.extra_content?.google?.thought_signature
+    if (sig === 'corrupt-sig') return json(res, 400, invalidSigError)
+    return json(res, 200, HI)
+  })
+  try {
+    const history: Turn[] = [
+      { role: 'user', text: 'Analyze.' },
+      {
+        role: 'assistant',
+        text: '',
+        toolCalls: [{ id: 'c1', name: 'get', input: { path: 'views' } }],
+        raw: [
+          {
+            id: 'c1',
+            type: 'function',
+            function: { name: 'get', arguments: '{"path":"views"}' },
+            extra_content: { google: { thought_signature: 'corrupt-sig' } },
+          },
+        ],
+      },
+      { role: 'tool', results: [{ callId: 'c1', output: 'ok', isError: false }] },
+    ]
+    const reply = await complete(
+      {
+        provider: findProvider('llm', 'jaspers')!,
+        baseUrl: served.baseUrl,
+        model: 'main',
+        token: 'tok',
+        fetch,
+      },
+      'System',
+      history,
+      [GET],
+      { effort: 'medium' },
+    )
+    assert.equal(reply.text, 'Hi.')
+    assert.equal(served.bodies.length, 2)
+    assert.equal(served.bodies[1]!.reasoning_effort, 'medium')
+    const retryCalls = (served.bodies[1]!.messages as Array<{ tool_calls?: Array<{ extra_content?: unknown }> }>)[2]!
+      .tool_calls!
+    assert.deepEqual(retryCalls[0]!.extra_content, { google: { thought_signature: SKIP_THOUGHT_SIGNATURE } })
+  } finally {
+    served.close()
   }
 })
