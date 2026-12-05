@@ -83,6 +83,7 @@ export function setInfo(id: string, patch: Partial<ConnectionInfo>): void {
         ? previous.tools
         : (patch.tools ?? previous.tools)
     const next = { ...previous, ...patch, tools }
+    if (!next.updateRequired) delete next.updateRequired
     if (stableStringify(previous) === stableStringify(next)) return state
     return { ...state, connections: { ...state.connections, [id]: next } }
   })

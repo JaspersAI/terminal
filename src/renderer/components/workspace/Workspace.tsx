@@ -28,6 +28,7 @@ import { ConnectivityBanner } from './ConnectivityBanner'
 import { EyeDot } from './EyeDot'
 import { ProfileBanner } from './ProfileBanner'
 import { TabBar } from './TabBar'
+import { UpdateBanner } from './UpdateBanner'
 import { UpdateButton } from './UpdateButton'
 
 interface Props {
@@ -207,6 +208,7 @@ export function Workspace({ onOpenRooms }: Props): ReactElement {
       </header>
       <ConnectivityBanner />
       <ProfileBanner />
+      <UpdateBanner />
       <div className="relative min-h-0 flex-1">
         {/* Keep visited tabs mounted in stable order so switching tabs preserves live view state. */}
         {mountedIds.map((id) => (

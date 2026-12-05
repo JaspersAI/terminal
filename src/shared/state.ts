@@ -97,6 +97,8 @@ export interface ConnectionInfo {
   missing: string[]
   /** What the server wrote about its tools when it connected, for a model that has to use them. */
   instructions: string | null
+  /** True when the server signaled a retired/unsupported endpoint and background retries stopped until the app or plugin updates. */
+  updateRequired?: boolean
 }
 
 /** A named data call, as the renderer and the orchestrator see it. Main's registry holds the rest. */

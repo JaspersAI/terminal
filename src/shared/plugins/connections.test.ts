@@ -2,11 +2,15 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   checkConnection,
+  connectionFailureDecision,
   connectionUrls,
+  httpStatusOf,
+  isJaspersEndpoint,
   isStaleHttpSession,
   offeredTools,
   offersTool,
   resolveSecrets,
+  retiredEndpointMessage,
   savedBearerToken,
   secretProgress,
   secretRefs,
@@ -435,4 +439,127 @@ test('savedBearerToken lets an OAuth connection reuse a saved plugin token secre
     null,
   )
   assert.equal(savedBearerToken(checkConnection(HTTP, 'research/jaspers'), { token: 'key-123' }), null)
+})
+
+test('httpStatusOf extracts valid HTTP status codes from error codes and SDK messages without matching ports', () => {
+  assert.equal(httpStatusOf(Object.assign(new Error('Gone'), { code: 410 }), 'Gone'), 410)
+  assert.equal(
+    httpStatusOf(new Error('HTTP 522'), 'HTTP 522 trying to load well-known OAuth protected resource metadata.'),
+    522,
+  )
+  assert.equal(
+    httpStatusOf(new Error('HTTP 521'), 'HTTP 521 trying to load well-known OAuth protected resource metadata.'),
+    521,
+  )
+  assert.equal(httpStatusOf(new Error('bad'), 'Error POSTing to endpoint (HTTP 502): Bad Gateway'), 502)
+  assert.equal(httpStatusOf(new Error('upgrade'), 'Server responded with status code: 426'), 426)
+  assert.equal(httpStatusOf(new Error('conn'), 'connect ECONNREFUSED 127.0.0.1:5220'), null)
+  assert.equal(httpStatusOf(Object.assign(new Error('dns'), { code: 'ENOTFOUND' }), 'getaddrinfo ENOTFOUND'), null)
+})
+
+test('isJaspersEndpoint matches jsprai.com and subdomains only', () => {
+  assert.equal(isJaspersEndpoint('https://jsprai.com/mcp'), true)
+  assert.equal(isJaspersEndpoint('https://r.jsprai.com/mcp'), true)
+  assert.equal(isJaspersEndpoint('https://analyst-api.jsprai.com/mcp/open'), true)
+  assert.equal(isJaspersEndpoint('https://notjsprai.com/mcp'), false)
+  assert.equal(isJaspersEndpoint('https://jsprai.com.example.com/mcp'), false)
+  assert.equal(isJaspersEndpoint('not a url'), false)
+  assert.equal(isJaspersEndpoint(undefined), false)
+})
+
+test('connectionFailureDecision stops immediately on 410/426 and caps persistent unreachable-origin retries', () => {
+  const base = {
+    url: 'https://r.jsprai.com/mcp',
+    plugin: 'research',
+    message: 'HTTP 522 trying to load well-known OAuth protected resource metadata.',
+    statusCode: 522,
+    retry: 0,
+    maxRetries: 5,
+  }
+
+  // Explicit 410 Gone or 426 Upgrade Required stops immediately on retry 0 for any HTTP endpoint.
+  const gone = connectionFailureDecision({ ...base, url: 'https://api.example.com/mcp', statusCode: 410 })
+  assert.equal(gone.retry, false)
+  assert.equal(gone.updateRequired, true)
+  assert.match(gone.message, /no longer supported or has moved/i)
+
+  const upgrade = connectionFailureDecision({
+    ...base,
+    statusCode: 426,
+    appUpdateAvailable: '0.14.16',
+    appUpdateReady: true,
+  })
+  assert.equal(upgrade.retry, false)
+  assert.equal(upgrade.updateRequired, true)
+  assert.match(upgrade.message, /Restart to update Jaspers to 0\.14\.16/)
+
+  // Early 522 attempts still retry so brief deploys recover automatically.
+  assert.deepEqual(connectionFailureDecision(base), { retry: true, updateRequired: false, message: base.message })
+  assert.deepEqual(
+    connectionFailureDecision({ ...base, retry: 1, appUpdateAvailable: '0.14.16', appUpdateReady: true }),
+    {
+      retry: true,
+      updateRequired: false,
+      message: base.message,
+    },
+  )
+
+  // When a Jaspers endpoint keeps returning 522 and an update is waiting, stop at retry 2 instead of looping forever.
+  const stoppedEarly = connectionFailureDecision({
+    ...base,
+    retry: 2,
+    appUpdateAvailable: '0.14.16',
+    appUpdateReady: true,
+  })
+  assert.equal(stoppedEarly.retry, false)
+  assert.equal(stoppedEarly.updateRequired, true)
+  assert.match(stoppedEarly.message, /Restart to update Jaspers to 0\.14\.16/)
+
+  // Even without a staged update, exhausting the retry ladder on a Jaspers 522 stops the 5-minute loop and prompts an update.
+  const exhaustedJaspers = connectionFailureDecision({ ...base, retry: 5 })
+  assert.equal(exhaustedJaspers.retry, false)
+  assert.equal(exhaustedJaspers.updateRequired, true)
+  assert.match(exhaustedJaspers.message, /Update Jaspers Terminal or the research plugin/)
+
+  // Third-party unreachable origin with no waiting update pauses background retries without claiming an app update is required.
+  const exhaustedThirdParty = connectionFailureDecision({
+    ...base,
+    url: 'https://mcp.example.com/mcp',
+    retry: 5,
+  })
+  assert.equal(exhaustedThirdParty.retry, false)
+  assert.equal(exhaustedThirdParty.updateRequired, false)
+  assert.match(exhaustedThirdParty.message, /Automatic retries paused/)
+
+  // Transient 503, offline DNS errors, and stdio servers keep retrying normally.
+  assert.equal(connectionFailureDecision({ ...base, statusCode: 503, retry: 5 }).retry, true)
+  assert.equal(connectionFailureDecision({ ...base, statusCode: null, retry: 5 }).retry, true)
+  assert.equal(connectionFailureDecision({ ...base, url: undefined, statusCode: 410, retry: 0 }).retry, true)
+})
+
+test('retiredEndpointMessage names whichever app or plugin update is ready', () => {
+  assert.match(
+    retiredEndpointMessage({
+      plugin: 'research',
+      appUpdateAvailable: '0.14.16',
+      appUpdateReady: true,
+      pluginUpdateAvailable: '1.2.0',
+    }),
+    /Restart to update Jaspers to 0\.14\.16, or update the research plugin to 1\.2\.0/,
+  )
+  assert.match(
+    retiredEndpointMessage({
+      plugin: 'research',
+      pluginUpdateAvailable: '1.2.0',
+    }),
+    /Update the research plugin to 1\.2\.0 in Settings > Plugins/,
+  )
+  assert.match(
+    retiredEndpointMessage({
+      plugin: 'research',
+      appUpdateAvailable: '0.14.16',
+      appUpdateReady: false,
+    }),
+    /Jaspers 0\.14\.16 is downloading/,
+  )
 })

@@ -254,6 +254,123 @@ export function shouldReconnectOnCall(state: {
   return state.lastFailedAt === null || state.now - state.lastFailedAt >= state.cooldownMs
 }
 
+const HTTP_STATUS_IN_MESSAGE = /\b(?:HTTP\s+|status(?:\s+code)?\s*[:=]?\s*)(\d{3})\b/i
+/** Status codes where a server explicitly says the endpoint is gone or the client must upgrade. */
+const IMMEDIATE_RETIRED_STATUSES = new Set([410, 426])
+/** Status codes typical of removed routes or decommissioned origins (Cloudflare 521-523/530, 502, 404). */
+const UNREACHABLE_ENDPOINT_STATUSES = new Set([404, 502, 521, 522, 523, 530])
+/**
+ * When a Jaspers endpoint is unreachable and an app or plugin update is already waiting, stop
+ * retrying after this many 0-based attempts (~45 s) rather than looping through the full ladder.
+ */
+const UPDATE_WAITING_STOP_RETRY = 2
+
+/** Extracts an HTTP status code (100-599) from an error's numeric `code` or `HTTP <n>` / `status <n>` text. */
+export function httpStatusOf(err: unknown, message: string): number | null {
+  if (err && typeof err === 'object') {
+    const code = (err as { code?: unknown }).code
+    if (typeof code === 'number' && Number.isInteger(code) && code >= 100 && code < 600) return code
+  }
+  const match = HTTP_STATUS_IN_MESSAGE.exec(message)
+  if (!match) return null
+  const code = Number(match[1])
+  return code >= 100 && code < 600 ? code : null
+}
+
+/** Whether a connection URL points at a Jaspers-hosted domain (`jsprai.com` or `*.jsprai.com`). */
+export function isJaspersEndpoint(url: string | undefined): boolean {
+  if (!url) return false
+  try {
+    const host = new URL(url).hostname.toLowerCase()
+    return host === 'jsprai.com' || host.endsWith('.jsprai.com')
+  } catch {
+    return false
+  }
+}
+
+export interface ConnectionFailureInput {
+  /** The connection's HTTP URL, when transport is http; undefined for stdio. */
+  url?: string
+  /** The owning plugin's id, for user-facing wording. */
+  plugin: string
+  /** Redacted error message from the failed attempt. */
+  message: string
+  /** HTTP status code extracted from the failure, if any. */
+  statusCode: number | null
+  /** 0-based retry index of the attempt that just failed. */
+  retry: number
+  /** Number of automatic background retry steps in the backoff ladder. */
+  maxRetries: number
+  /** Newer app version downloading or staged, if any. */
+  appUpdateAvailable?: string | null
+  /** Whether a staged app update is ready to install on restart. */
+  appUpdateReady?: boolean
+  /** Newer version of the owning plugin waiting to be installed, if any. */
+  pluginUpdateAvailable?: string | null
+}
+
+export interface ConnectionFailureDecision {
+  /** Whether main should arm another automatic background retry timer. */
+  retry: boolean
+  /** Whether the failure signals a retired/unsupported endpoint requiring an update. */
+  updateRequired: boolean
+  /** User-facing error text stored on `ConnectionInfo.error`. */
+  message: string
+}
+
+/**
+ * Decides whether a failed MCP connection attempt should retry in the background or stop and
+ * prompt the user to update. Explicit `410 Gone` / `426 Upgrade Required` responses stop
+ * immediately; persistent unreachable-origin errors (`404`, `502`, `521`-`523`, `530`) stop once
+ * the backoff ladder is exhausted (or sooner when an app/plugin update is already waiting on a
+ * Jaspers endpoint) instead of looping every 5 minutes indefinitely.
+ */
+export function connectionFailureDecision(input: ConnectionFailureInput): ConnectionFailureDecision {
+  if (!input.url) return { retry: true, updateRequired: false, message: input.message }
+  const code = input.statusCode
+  if (code !== null && IMMEDIATE_RETIRED_STATUSES.has(code)) {
+    return { retry: false, updateRequired: true, message: retiredEndpointMessage(input) }
+  }
+  if (code !== null && UNREACHABLE_ENDPOINT_STATUSES.has(code)) {
+    const jaspers = isJaspersEndpoint(input.url)
+    const updateWaiting = Boolean(input.appUpdateAvailable) || Boolean(input.pluginUpdateAvailable)
+    if (jaspers && updateWaiting && input.retry >= UPDATE_WAITING_STOP_RETRY) {
+      return { retry: false, updateRequired: true, message: retiredEndpointMessage(input) }
+    }
+    if (input.retry >= input.maxRetries) {
+      if (jaspers || updateWaiting) {
+        return { retry: false, updateRequired: true, message: retiredEndpointMessage(input) }
+      }
+      return {
+        retry: false,
+        updateRequired: false,
+        message: `${input.message.replace(/\s+$/, '')} Automatic retries paused — click Reconnect when the server is back.`,
+      }
+    }
+  }
+  return { retry: true, updateRequired: false, message: input.message }
+}
+
+/** Clear user-facing guidance when a connection hits a retired or unsupported endpoint. */
+export function retiredEndpointMessage(
+  input: Pick<ConnectionFailureInput, 'plugin' | 'appUpdateAvailable' | 'appUpdateReady' | 'pluginUpdateAvailable'>,
+): string {
+  const { plugin, appUpdateAvailable, appUpdateReady, pluginUpdateAvailable } = input
+  if (appUpdateReady && appUpdateAvailable && pluginUpdateAvailable) {
+    return `This endpoint is no longer reachable. Restart to update Jaspers to ${appUpdateAvailable}, or update the ${plugin} plugin to ${pluginUpdateAvailable} in Settings > Plugins.`
+  }
+  if (appUpdateReady && appUpdateAvailable) {
+    return `This endpoint is no longer reachable. Restart to update Jaspers to ${appUpdateAvailable}.`
+  }
+  if (pluginUpdateAvailable) {
+    return `This endpoint is no longer reachable. Update the ${plugin} plugin to ${pluginUpdateAvailable} in Settings > Plugins.`
+  }
+  if (appUpdateAvailable) {
+    return `This endpoint is no longer reachable. Jaspers ${appUpdateAvailable} is downloading — restart once it is ready.`
+  }
+  return `This endpoint is no longer supported or has moved. Update Jaspers Terminal or the ${plugin} plugin, then reconnect.`
+}
+
 function texts(connection: Connection): string[] {
   return [
     ...(connection.url ? [connection.url] : []),

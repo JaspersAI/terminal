@@ -149,7 +149,7 @@ function ConnectionEntry({
         <>
           {connection.transport === 'http' ? 'HTTP' : 'stdio'} ·{' '}
           <span className={ALERT.includes(connection.status) ? 'text-destructive' : undefined}>
-            {STATUS[connection.status]}
+            {connection.updateRequired ? 'Update required' : STATUS[connection.status]}
           </span>
           {connection.status === 'ready' &&
             `, ${connection.tools.length} tool${connection.tools.length === 1 ? '' : 's'}`}
@@ -168,6 +168,7 @@ interface SectionProps {
 }
 
 function ConnectionSection({ connection, form, secrets, onRemoved }: SectionProps): ReactElement {
+  const updates = useAppState((s) => s.updates)
   const [failed, setFailed] = useState<string | null>(null)
   const [confirming, setConfirming] = useState(false)
   const plugin = pluginOf(connection.id)
@@ -190,7 +191,7 @@ function ConnectionSection({ connection, form, secrets, onRemoved }: SectionProp
       <div className="flex flex-wrap items-baseline gap-x-3 pr-8">
         <h3 className="text-base font-semibold">{connection.id}</h3>
         <span className={`text-sm ${ALERT.includes(connection.status) ? 'text-destructive' : 'text-muted-foreground'}`}>
-          {STATUS[connection.status]}
+          {connection.updateRequired ? 'Update required' : STATUS[connection.status]}
         </span>
       </div>
       {connection.error && <ErrorText text={connection.error} className="mt-1" />}
@@ -234,6 +235,20 @@ function ConnectionSection({ connection, form, secrets, onRemoved }: SectionProp
                 Sign in with Jaspers
               </button>
             )}
+            {connection.updateRequired && updates.status === 'ready' && (
+              <button type="button" onClick={() => act({ type: 'updates.install' })} className={BUTTON}>
+                Restart to update
+              </button>
+            )}
+            {connection.updateRequired &&
+              updates.supported &&
+              updates.status !== 'ready' &&
+              updates.status !== 'checking' &&
+              updates.status !== 'downloading' && (
+                <button type="button" onClick={() => act({ type: 'updates.check' })} className={BUTTON}>
+                  Check for updates
+                </button>
+              )}
             <button
               type="button"
               onClick={() => act({ type: 'connection.reconnect', id: connection.id })}
