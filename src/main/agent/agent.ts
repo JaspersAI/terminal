@@ -33,6 +33,7 @@ import { asRun } from './utils/record'
 import { request } from './utils/request'
 import { emit, Stopped, telling, type Live } from './utils/runs'
 import { budget, type LlmConfig } from './utils/settings'
+import { threadKey } from './threads'
 import { citedBy, mend, offered, putAway, restate, sentOf, shorten, userLine } from './utils/thread'
 
 // The agent loop. One run per request: call the model, run whatever tools it asks for, feed the results
@@ -166,8 +167,9 @@ async function loop({
     const upgraded = onEscalate()
     if (!upgraded) return false
     escalated = true
+    const switchedModel = threadKey(upgraded) !== threadKey(activeConfig)
     activeConfig = upgraded
-    history.splice(0, history.length, ...portable(history))
+    if (switchedModel) history.splice(0, history.length, ...portable(history))
     tell('Escalating room to main model')
     return true
   }
