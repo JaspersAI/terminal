@@ -11,6 +11,7 @@ import {
   HUMAN_ROOM_ANSWER,
   isForPeople,
   isPersonInShare,
+  isSharedRoomTab,
   matchTeammateMentions,
   membersWithoutPerson,
   membersWithPerson,
@@ -472,4 +473,15 @@ test('a share with no member and no one invited has nobody in it', () => {
   assert.equal(nobodyIn({ members: [], pendingEmails: [] }), true)
   assert.equal(nobodyIn({ members: [member], pendingEmails: [] }), false)
   assert.equal(nobodyIn({ members: [], pendingEmails: ['dave@other.com'] }), false)
+})
+
+test('isSharedRoomTab distinguishes a single shared room tab from own tabs and mirrored shared tabs', () => {
+  assert.equal(isSharedRoomTab(undefined), false)
+  assert.equal(isSharedRoomTab({ shareId: 's1' }), false)
+  assert.equal(isSharedRoomTab({ shareId: 's1', replica: true, replicaKind: 'room' }), true)
+  assert.equal(isSharedRoomTab({ shareId: 's1', replica: true, replicaKind: 'workspace' }), false)
+  // Falls back to share.kind when replicaKind was absent, and treats unknown replica tabs as workspace tabs.
+  assert.equal(isSharedRoomTab({ shareId: 's1', replica: true }, { kind: 'room' }), true)
+  assert.equal(isSharedRoomTab({ shareId: 's1', replica: true }, { kind: 'workspace' }), false)
+  assert.equal(isSharedRoomTab({ shareId: 's1', replica: true }, null), false)
 })

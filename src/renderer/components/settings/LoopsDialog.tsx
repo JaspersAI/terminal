@@ -1,7 +1,14 @@
 import { useEffect, useMemo, useRef, useState, type ReactElement } from 'react'
 import type { TerminalSession } from '../../../shared/agent/history'
 import type { Exchange } from '../../../shared/agent/transcript'
-import { peopleIn, personDetail, personName, roomSharing, type SharePerson } from '../../../shared/collab/collab'
+import {
+  isSharedRoomTab,
+  peopleIn,
+  personDetail,
+  personName,
+  roomSharing,
+  type SharePerson,
+} from '../../../shared/collab/collab'
 import {
   CHANGE_TEXT,
   globalRoomLog,
@@ -359,7 +366,7 @@ export function LoopsDialog({ onClose }: Props): ReactElement {
                             })
                         : 'a teammate'
                       const readOnly = !collab.connected || (share !== null && !share.ownerOnline)
-                      const inSharedTab = Boolean(tabWs?.replica)
+                      const inSharedTab = Boolean(tabWs?.replica) && !isSharedRoomTab(tabWs, share)
                       return (
                         <SharedLogRow
                           key={entry.loop.id}
