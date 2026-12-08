@@ -27,7 +27,7 @@ To stop, use **Stop sharing** in the same place. Your room is untouched; it goes
 
 ## What a teammate sees and can do
 
-A room shared with you appears on your grid (a shared tab appears as a tab of its own), marked with its owner. In it you can:
+A room shared with you opens in a new tab of its own (`Shared`, `Shared 2`, …), and a shared tab appears as a tab with its owner's name, each marked with its owner. In it you can:
 
 - **Ask its agent**, in the room's command line or through Central and Orb. Your question runs on the owner's terminal, under your name, and the answer lands in the room's conversation for everyone.
 - **Message the people in it.** Start a message with `@` and someone's name or address (`@Sam Carter`, `@sam`, `@sam@fund.com`, or `@all`). It is filed in the room's conversation and the agent is not asked. Any other message goes to the agent.

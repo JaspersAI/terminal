@@ -18,6 +18,7 @@ import {
   CHAT_SHARED,
   dataKey,
   liveKey,
+  nextSharedTabName,
   queryKey,
   readBundlePart,
   readChatPart,
@@ -860,10 +861,12 @@ export function createCollabEngine<S extends CollabEngineState>(deps: CollabEngi
     const at = deps.now()
     deps.update((state) => {
       const mirror = structure.kind === 'workspace'
-      const tabId = mirror ? replicaTabId(shareId) : null
+      const tabId = replicaTabId(shareId)
       let next: S = state
-      if (tabId && !next.workspaces.some((one) => one.id === tabId)) {
-        const tab: Workspace = { id: tabId, name: structure.tab?.name ?? share.title, shareId, replica: true }
+      const hasTab = next.workspaces.some((one) => one.id === tabId)
+      if (!hasTab && (mirror || structure.rooms.length > 0)) {
+        const name = mirror ? (structure.tab?.name ?? share.title) : nextSharedTabName(next.workspaces)
+        const tab: Workspace = { id: tabId, name, shareId, replica: true, replicaKind: structure.kind }
         next = {
           ...next,
           workspaces: [...next.workspaces, tab],
@@ -871,19 +874,30 @@ export function createCollabEngine<S extends CollabEngineState>(deps: CollabEngi
           loops: { ...next.loops, [tabId]: { seq: globalSeq(next.loops), list: [] } },
         }
       }
-      if (tabId) {
+      if (mirror) {
         next = {
           ...next,
           workspaces: next.workspaces.map((one) =>
             one.id === tabId
-              ? { ...one, name: structure.tab?.name ?? one.name, color: structure.tab?.color ?? null }
+              ? {
+                  ...one,
+                  name: structure.tab?.name ?? one.name,
+                  color: structure.tab?.color ?? null,
+                  replicaKind: 'workspace',
+                }
               : one,
+          ),
+        }
+      } else if (hasTab) {
+        next = {
+          ...next,
+          workspaces: next.workspaces.map((one) =>
+            one.id === tabId && one.replicaKind !== 'room' ? { ...one, replicaKind: 'room' } : one,
           ),
         }
       }
       for (const ref of structure.rooms) {
-        const tab = tabId ?? replicaTab(next, shareId, ref.id) ?? ownTab(next)
-        const placed = withReplicaRoom(next.grids[tab] ?? {}, next.loops[tab] ?? NO_LOOPS, shareId, ref, {
+        const placed = withReplicaRoom(next.grids[tabId] ?? {}, next.loops[tabId] ?? NO_LOOPS, shareId, ref, {
           minSeq: globalSeq(next.loops),
           mirror,
           at,
@@ -891,14 +905,15 @@ export function createCollabEngine<S extends CollabEngineState>(deps: CollabEngi
         })
         next = {
           ...next,
-          grids: { ...next.grids, [tab]: placed.grids },
-          loops: { ...next.loops, [tab]: placed.loops },
+          grids: { ...next.grids, [tabId]: placed.grids },
+          loops: { ...next.loops, [tabId]: placed.loops },
         }
       }
       const kept = new Set(structure.rooms.map((ref) => ref.id))
       for (const [tab, loops] of Object.entries(next.loops)) {
         for (const loop of loops.list) {
-          if (loop.shareId !== shareId || !loop.replica || kept.has(loop.replica.room)) continue
+          if (loop.shareId !== shareId || !loop.replica) continue
+          if (tab === tabId && kept.has(loop.replica.room)) continue
           const without = withoutRoom(next.grids[tab] ?? {}, next.loops[tab]!, loop.id)
           next = {
             ...next,
@@ -909,13 +924,6 @@ export function createCollabEngine<S extends CollabEngineState>(deps: CollabEngi
       }
       return next
     })
-  }
-
-  /** Where a room shared on its own lands: the tab on screen, unless that one is a teammate's. */
-  function ownTab(state: S): string {
-    const current = state.workspaces.find((one) => one.id === state.currentWorkspaceId)
-    if (current && !current.replica) return current.id
-    return state.workspaces.find((one) => !one.replica)?.id ?? state.currentWorkspaceId
   }
 
   /** Tells the views on these tiles to read their data again: what they drew has changed. */

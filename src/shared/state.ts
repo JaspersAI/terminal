@@ -43,8 +43,10 @@ export interface Workspace {
   window?: number
   /** The share this tab is in, when it is shared with teammates (shared/collab/collab.ts). */
   shareId?: string
-  /** Set on a copy of a teammate's shared tab: its rooms are replicas, laid out as the owner has them. */
+  /** Set on a tab holding a teammate's shared tab or shared room: its rooms are replicas. */
   replica?: true
+  /** Whether a replica tab mirrors a teammate's tab (`'workspace'`) or holds a single shared room (`'room'`). */
+  replicaKind?: 'room' | 'workspace'
 }
 
 /** Names are trimmed and capped. Main rejects anything else. */

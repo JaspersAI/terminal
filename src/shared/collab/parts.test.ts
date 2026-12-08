@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import { DEFAULT_SIZE, EMPTY_GRID, layoutOf, placeFramed, type Grid } from '../grid/grid.ts'
 import { frameOf, NO_LOOPS, withLoopAsked, type Loops } from '../loops/loops.ts'
 import {
+  nextSharedTabName,
   readBundlePart,
   readChatPart,
   readRoomPart,
@@ -316,4 +317,14 @@ test('readBundlePart preserves viewerSources scoped to the plugin and ViewInfo.n
   assert.ok(bundle)
   assert.deepEqual(bundle.viewerSources, ['slack/read-thread', 'slack/send'])
   assert.equal(bundle.views[0]?.noStore, true)
+})
+
+test('nextSharedTabName names the first shared-room tab "Shared" and increments for each additional share', () => {
+  assert.equal(nextSharedTabName([{ name: 'Tab 1' }]), 'Shared')
+  assert.equal(nextSharedTabName([{ name: 'Tab 1' }, { name: 'Shared' }]), 'Shared 2')
+  assert.equal(nextSharedTabName([{ name: 'Tab 1' }, { name: 'Shared' }, { name: 'Shared 2' }]), 'Shared 3')
+  // Case-insensitive collision avoidance and lowest-unused reuse after a share is left.
+  assert.equal(nextSharedTabName([{ name: 'Tab 1' }, { name: 'shared' }]), 'Shared 2')
+  assert.equal(nextSharedTabName([{ name: 'Tab 1' }, { name: 'Shared 2' }]), 'Shared')
+  assert.equal(nextSharedTabName([{ name: 'Tab 1' }, { name: 'Shared' }, { name: 'Shared 3' }]), 'Shared 2')
 })

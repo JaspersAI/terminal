@@ -120,7 +120,7 @@ import { installDefaultsForSignUp, removeInstalled } from './plugins/install'
 import { connect } from './plugins/mcp'
 import { dismissNotice } from './app/notices'
 import { authorize } from './plugins/oauth'
-import { personName } from '../shared/collab/collab'
+import { isSharedRoomTab, personName } from '../shared/collab/collab'
 import { TEAM_CHAT_PLUGIN_ID, TEAM_CHAT_VIEW } from '../shared/collab/team-chat'
 import { checkSignIn, signIn, signOut, signedIn } from './jaspers/jaspers'
 import {
@@ -886,7 +886,7 @@ export function detachTab(id: string): void {
 }
 
 export function renameWorkspace(id: string, rawName: string): void {
-  ownTab(id)
+  ownTabStyle(id)
   const name = rawName.trim()
   if (!name || name.length > WORKSPACE_NAME_MAX) {
     throw new Error(`Tab names are 1 to ${WORKSPACE_NAME_MAX} characters.`)
@@ -898,7 +898,7 @@ export function renameWorkspace(id: string, rawName: string): void {
 }
 
 export function colorWorkspace(id: string, rawColor: string | null): void {
-  ownTab(id)
+  ownTabStyle(id)
   const color = rawColor === null ? null : rawColor.trim().toLowerCase()
   if (color !== null && !isTabColor(color)) {
     throw new Error('Choose a color from the 32-color palette, or null for default grayscale.')
@@ -1336,9 +1336,12 @@ export function deleteLoop(workspaceId: string, loopId: string): void {
     initialState.loops[tabId]?.list.find((l) => l.id === loopId) ??
     initialState.loops[tabId]?.closed?.find((c) => c.loop.id === loopId)?.loop
   if (existingLoop?.shareId && existingLoop.replica) {
-    // A teammate's room is not this terminal's to delete. Leaving it takes it off this grid; one
-    // that came with a shared tab goes when the tab is left.
-    if (initialState.workspaces.find((one) => one.id === tabId)?.replica) {
+    // A teammate's room is not this terminal's to delete. Leaving a standalone shared room takes it
+    // (and its dedicated Shared tab) off this terminal; one that came with a shared tab goes when
+    // the tab is left.
+    const tab = initialState.workspaces.find((one) => one.id === tabId)
+    const share = initialState.collab.shares.find((one) => one.shareId === existingLoop.shareId)
+    if (tab?.replica && !isSharedRoomTab(tab, share)) {
       throw new Error('This room is part of a tab a teammate shared. Leave the tab to take it off this terminal.')
     }
     void leaveShare(existingLoop.shareId).catch((err: unknown) => addNotice('collab', message(err)))
@@ -1651,11 +1654,28 @@ function ownRoom(workspaceId: string, loopId: string, done: string): void {
   )
 }
 
-/** Refuses a change to a tab that is a copy of a teammate's: it follows theirs. */
+/** Refuses placing own rooms on a replica tab (a teammate's shared tab or a shared room's dedicated tab). */
 function ownTab(id: string): void {
-  const tab = getState().workspaces.find((one) => one.id === id)
-  if (tab?.replica)
-    throw new Error(`This tab is ${ownerOf(tab.shareId)}'s: it follows theirs. Leave it to take it off this terminal.`)
+  const state = getState()
+  const tab = state.workspaces.find((one) => one.id === id)
+  if (!tab?.replica) return
+  const share = tab.shareId ? state.collab.shares.find((one) => one.shareId === tab.shareId) : undefined
+  if (isSharedRoomTab(tab, share)) {
+    throw new Error(
+      `This tab holds ${ownerOf(tab.shareId)}'s shared room: add new rooms on one of your own tabs instead.`,
+    )
+  }
+  throw new Error(`This tab is ${ownerOf(tab.shareId)}'s: it follows theirs. Leave it to take it off this terminal.`)
+}
+
+/** Refuses renaming or recoloring a mirrored shared tab: its name and color follow the owner's. */
+function ownTabStyle(id: string): void {
+  const state = getState()
+  const tab = state.workspaces.find((one) => one.id === id)
+  if (!tab?.replica) return
+  const share = tab.shareId ? state.collab.shares.find((one) => one.shareId === tab.shareId) : undefined
+  if (isSharedRoomTab(tab, share)) return
+  throw new Error(`This tab is ${ownerOf(tab.shareId)}'s: it follows theirs. Leave it to take it off this terminal.`)
 }
 
 /**

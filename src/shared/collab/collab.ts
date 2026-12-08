@@ -191,6 +191,15 @@ export function tabSharing(collab: CollabState, workspace: Pick<Workspace, 'shar
   }
 }
 
+/** Whether a tab is a replica tab created to host a single shared room (rather than a mirrored shared tab). */
+export function isSharedRoomTab(
+  workspace: Pick<Workspace, 'shareId' | 'replica' | 'replicaKind'> | undefined,
+  share?: Pick<CollabShare, 'kind'> | null,
+): boolean {
+  if (!workspace?.replica) return false
+  return workspace.replicaKind === 'room' || share?.kind === 'room'
+}
+
 /** Everyone in a share but the one reading: the owner first, then the members. */
 export function othersIn(
   share: CollabShare,

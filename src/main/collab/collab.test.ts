@@ -487,13 +487,20 @@ function terminal(
       engine.changed('ws')
     },
     /** The app's own edit of a tile's state, as an action makes it. */
-    edit(elementId: string, path: string[], value: unknown): void {
-      const grid = state.grids.ws![1]!
+    edit(elementId: string, path: string[], value: unknown, tab?: string): void {
+      const targetTab =
+        tab ??
+        Object.keys(state.grids).find((id) => state.grids[id]?.[1]?.panels.some((p) => p.elementId === elementId)) ??
+        'ws'
+      const grid = state.grids[targetTab]![1]!
       const panels = grid.panels.map((panel) =>
         panel.elementId === elementId ? { ...panel, state: setIn(panel.state, path, value) } : panel,
       )
-      state = { ...state, grids: { ...state.grids, ws: { ...state.grids.ws, 1: { ...grid, panels } } } }
-      engine.changed('ws')
+      state = {
+        ...state,
+        grids: { ...state.grids, [targetTab]: { ...state.grids[targetTab], 1: { ...grid, panels } } },
+      }
+      engine.changed(targetTab)
     },
   }
 }
@@ -505,6 +512,17 @@ function roomOf(node: { state: CollabEngineState }, tab = 'ws'): { loop: Loop; p
   if (!loop || !frame) return null
   const grid = node.state.grids[tab]![frame.window]!
   return { loop, grid, panels: layoutOf(grid, frame.element.id).panels }
+}
+
+/** The replica tab holding a share on `node`, or undefined when none exists. */
+function sharedTabOf(node: { state: CollabEngineState }, shareId?: string) {
+  return node.state.workspaces.find((one) => one.replica && (shareId === undefined || one.shareId === shareId))
+}
+
+/** The replica room on `node`'s replica tab, if any. */
+function sharedRoomOf(node: { state: CollabEngineState }, shareId?: string) {
+  const tab = sharedTabOf(node, shareId)
+  return tab ? roomOf(node, tab.id) : null
 }
 
 /** Alice with one room holding a note, Bob with an empty tab, the two of them teammates and connected. */
@@ -537,22 +555,29 @@ async function pair(t: TestContext) {
   return { server, alice, bob, settle, room: made.loop.id, note: placed.element.id }
 }
 
-test('a room shared with a teammate is drawn on their grid as a replica, tiles and conversation with it', async (t) => {
+test('a room shared with a teammate opens in a new "Shared" tab as a replica, tiles and conversation with it', async (t) => {
   const { alice, bob, settle, room } = await pair(t)
   alice.chats.set(`ws/${room}`, [{ at: 5, question: 'what moved?', answer: 'margins' }])
 
   await alice.engine.shareRoom('ws', room, ['bob'])
   await settle()
 
-  const replica = roomOf(bob)
-  assert.ok(replica, "the room is on the teammate's grid")
+  const tab = sharedTabOf(bob)
+  assert.ok(tab, 'a dedicated tab was created for the shared room')
+  assert.equal(tab.name, 'Shared')
+  assert.equal(tab.replicaKind, 'room')
+  assert.equal(roomOf(bob, 'ws'), null, "the teammate's own tab is untouched")
+  const replica = roomOf(bob, tab.id)
+  assert.ok(replica, 'the room is placed on the new Shared tab')
   assert.deepEqual(replica.loop.replica?.room, room)
   assert.equal(replica.loop.desc, 'NVDA earnings')
   assert.deepEqual(
     replica.panels.map((panel) => panel.state),
     [{ text: 'first' }],
   )
-  assert.deepEqual(bob.filed.get(`ws/${replica.loop.id}`), [{ at: 5, question: 'what moved?', answer: 'margins' }])
+  assert.deepEqual(bob.filed.get(`${tab.id}/${replica.loop.id}`), [
+    { at: 5, question: 'what moved?', answer: 'margins' },
+  ])
   assert.equal(bob.state.collab.shares[0]?.role, 'member')
   assert.equal(bob.state.collab.shares[0]?.ownerOnline, true)
   assert.ok(bob.notices.some((text) => text.includes('alice@fund.com shared a room')))
@@ -577,7 +602,7 @@ test('only what changed is sent, nothing is sent when nothing did, and a teammat
     server.writes.slice(sent).map((write) => write.keys),
     [[`room/${room}`]],
   )
-  assert.deepEqual(roomOf(bob)?.panels[0]?.state, { text: 'second' })
+  assert.deepEqual(sharedRoomOf(bob)?.panels[0]?.state, { text: 'second' })
 
   await settle()
   assert.equal(server.writes.length, sent + 1, 'the teammate taking it in sends nothing back')
@@ -588,8 +613,9 @@ test('an edit in a replica shows at once, reaches the owner, and is not undone b
   const { alice, bob, settle, room, note } = await pair(t)
   await alice.engine.shareRoom('ws', room, ['bob'])
   await settle()
-  const tile = roomOf(bob)!.panels[0]!
-  const panel = bob.engine.replica('ws', tile.id)!
+  const tab = sharedTabOf(bob)!
+  const tile = sharedRoomOf(bob)!.panels[0]!
+  const panel = bob.engine.replica(tab.id, tile.id)!
   assert.equal(panel.tile, note)
 
   // As the action does: told to the engine, then made in the tree.
@@ -599,23 +625,24 @@ test('an edit in a replica shows at once, reaches the owner, and is not undone b
   alice.edit(note, ['size'], 'large')
   t.mock.timers.tick(100)
   await new Promise((resolve) => setImmediate(resolve))
-  assert.equal(roomOf(bob)?.panels[0]?.state.text, 'bob typed')
+  assert.equal(sharedRoomOf(bob)?.panels[0]?.state.text, 'bob typed')
 
   await settle()
   assert.deepEqual(roomOf(alice)?.panels[0]?.state, { text: 'bob typed', size: 'large' })
-  assert.deepEqual(roomOf(bob)?.panels[0]?.state, { text: 'bob typed', size: 'large' })
+  assert.deepEqual(sharedRoomOf(bob)?.panels[0]?.state, { text: 'bob typed', size: 'large' })
 })
 
 test("an edit the owner's view refuses is taken back in the replica", async (t) => {
   const { alice, bob, settle, room } = await pair(t)
   await alice.engine.shareRoom('ws', room, ['bob'])
   await settle()
-  const tile = roomOf(bob)!.panels[0]!
-  bob.engine.set(bob.engine.replica('ws', tile.id)!, ['forbidden'], true)
+  const tab = sharedTabOf(bob)!
+  const tile = sharedRoomOf(bob)!.panels[0]!
+  bob.engine.set(bob.engine.replica(tab.id, tile.id)!, ['forbidden'], true)
   bob.edit(tile.elementId, ['forbidden'], true)
   await settle()
   assert.deepEqual(roomOf(alice)?.panels[0]?.state, { text: 'first' })
-  assert.deepEqual(roomOf(bob)?.panels[0]?.state, { text: 'first' })
+  assert.deepEqual(sharedRoomOf(bob)?.panels[0]?.state, { text: 'first' })
 })
 
 test("a teammate's question runs on the owner's terminal under their name; a message to people runs nothing", async (t) => {
@@ -623,6 +650,7 @@ test("a teammate's question runs on the owner's terminal under their name; a mes
   await alice.engine.shareRoom('ws', room, ['bob'])
   await settle()
   const shareId = bob.state.collab.shares[0]!.shareId
+  const tab = sharedTabOf(bob)!
 
   const asked = bob.engine.prompt(shareId, room, 'what is the margin?')
   await settle()
@@ -637,7 +665,7 @@ test("a teammate's question runs on the owner's terminal under their name; a mes
     ['[bob@fund.com] @alice look at this'],
   )
   assert.deepEqual(
-    bob.filed.get(`ws/${roomOf(bob)!.loop.id}`)?.map((one) => one.question),
+    bob.filed.get(`${tab.id}/${sharedRoomOf(bob)!.loop.id}`)?.map((one) => one.question),
     ['[bob@fund.com] @alice look at this'],
   )
 })
@@ -647,15 +675,16 @@ test("a replica's view gets its rows from the owner, and a source no tile of the
   alice.edit(note, ['source'], 'core/prices')
   await alice.engine.shareRoom('ws', room, ['bob'])
   await settle()
-  const panel = bob.engine.replica('ws', roomOf(bob)!.panels[0]!.id)!
+  const tab = sharedTabOf(bob)!
+  const panel = bob.engine.replica(tab.id, sharedRoomOf(bob)!.panels[0]!.id)!
 
-  const asked = bob.engine.source('ws', panel, 'core/prices', { ticker: 'NVDA' })
+  const asked = bob.engine.source(tab.id, panel, 'core/prices', { ticker: 'NVDA' })
   await settle()
   const key = await asked
   assert.deepEqual(alice.ran, ['core/prices'])
   assert.deepEqual(bob.datasets.get(key)?.rows, [{ ticker: 'NVDA', price: 901 }])
 
-  const other = bob.engine.source('ws', panel, 'core/mcp', { connection: 'mail', tool: 'send' })
+  const other = bob.engine.source(tab.id, panel, 'core/mcp', { connection: 'mail', tool: 'send' })
   const refused = assert.rejects(other, /not part of this room/)
   await settle()
   await refused
@@ -667,12 +696,13 @@ test('while the owner is away the replica stays as it was and is read-only', asy
   await alice.engine.shareRoom('ws', room, ['bob'])
   await settle()
   const shareId = bob.state.collab.shares[0]!.shareId
-  const panel = bob.engine.replica('ws', roomOf(bob)!.panels[0]!.id)!
+  const tab = sharedTabOf(bob)!
+  const panel = bob.engine.replica(tab.id, sharedRoomOf(bob)!.panels[0]!.id)!
 
   alice.disconnect()
   await settle()
   assert.equal(bob.state.collab.shares[0]?.ownerOnline, false)
-  assert.ok(roomOf(bob), 'the replica is still drawn')
+  assert.ok(sharedRoomOf(bob), 'the replica is still drawn')
   assert.match(bob.engine.writable(shareId) ?? '', /alice@fund\.com is offline/)
   assert.throws(() => bob.engine.set(panel, ['text'], 'x'), /offline/)
   await assert.rejects(bob.engine.prompt(shareId, room, 'anyone?'), /offline/)
@@ -682,7 +712,7 @@ test('while the owner is away the replica stays as it was and is read-only', asy
   assert.equal(bob.engine.writable(shareId), null)
 })
 
-test("stopping sharing takes the teammate's replica away and leaves the owner's room as it was", async (t) => {
+test("stopping sharing takes the teammate's replica and Shared tab away and leaves the owner's room as it was", async (t) => {
   const { alice, bob, settle, room } = await pair(t)
   await alice.engine.shareRoom('ws', room, ['bob'])
   await settle()
@@ -690,7 +720,8 @@ test("stopping sharing takes the teammate's replica away and leaves the owner's 
 
   await alice.engine.shareRoom('ws', room, [])
   await settle()
-  assert.equal(roomOf(bob), null)
+  assert.equal(sharedTabOf(bob), undefined)
+  assert.equal(sharedRoomOf(bob), null)
   assert.deepEqual(bob.state.collab.shares, [])
   assert.equal(roomOf(alice)?.loop.shareId, undefined)
   assert.deepEqual(roomOf(alice)?.panels, before)
@@ -710,13 +741,15 @@ test("a room of this terminal's own that the server no longer lists is unmarked,
   assert.deepEqual(kept.panels[0]?.state, { text: 'first' })
 })
 
-test('a teammate leaving takes the room off their terminal, and the last one to leave ends the share', async (t) => {
+test('a teammate leaving takes the room and its Shared tab off their terminal, and the last one to leave ends the share', async (t) => {
   const { alice, bob, settle, room, note } = await pair(t)
   await alice.engine.shareRoom('ws', room, ['bob'])
   await settle()
+  assert.equal(sharedTabOf(bob)?.name, 'Shared')
   await bob.engine.leave(bob.state.collab.shares[0]!.shareId)
   await settle()
-  assert.equal(roomOf(bob), null)
+  assert.equal(sharedTabOf(bob), undefined)
+  assert.equal(sharedRoomOf(bob), null)
   assert.equal(roomOf(alice)?.loop.shareId, undefined, 'nobody is left in it, so it is not shared')
   assert.deepEqual(alice.state.collab.shares, [])
   assert.deepEqual(roomOf(alice)?.panels.find((one) => one.elementId === note)?.state, { text: 'first' })
@@ -738,7 +771,8 @@ test("signing out takes teammates' rooms off this terminal and keeps its own", a
   await settle()
   bob.engine.signedOut()
   alice.engine.signedOut()
-  assert.equal(roomOf(bob), null)
+  assert.equal(sharedTabOf(bob), undefined)
+  assert.equal(sharedRoomOf(bob), null)
   assert.ok(roomOf(alice)?.loop.shareId, 'shared again when the same account is back')
   assert.deepEqual(alice.state.collab, EMPTY_COLLAB)
 })
@@ -778,7 +812,7 @@ test('an address that is not a teammate is invited, and nothing reaches them unt
   await alice.engine.shareRoom('ws', made.loop.id, ['dave@other.com'])
   await settle()
   assert.deepEqual(alice.state.collab.shares[0]?.pendingEmails, ['dave@other.com'])
-  assert.equal(roomOf(dave), null, 'nothing is drawn for someone who has not accepted')
+  assert.equal(sharedRoomOf(dave), null, 'nothing is drawn for someone who has not accepted')
   assert.deepEqual(dave.state.collab.teammates, [])
   assert.equal(dave.state.collab.incomingInvites.length, 1)
   // Not a teammate yet: the name they typed is never said without the address Account checked.
@@ -790,7 +824,8 @@ test('an address that is not a teammate is invited, and nothing reaches them unt
 
   await dave.engine.accept(dave.state.collab.incomingInvites[0]!.inviteId)
   await settle()
-  assert.deepEqual(roomOf(dave)?.panels[0]?.state, { text: 'hello' })
+  assert.equal(sharedTabOf(dave)?.name, 'Shared')
+  assert.deepEqual(sharedRoomOf(dave)?.panels[0]?.state, { text: 'hello' })
   assert.deepEqual(alice.state.collab.shares[0]?.pendingEmails, [])
 })
 
@@ -805,11 +840,11 @@ test('parts that are not what they should be are ignored, and the replica stays 
     tiles: [{ id: '../../etc', rect: { x: 0, y: 0, w: 4, h: 4 }, content: { kind: 'view', view: 'core/note' } }],
   })
   await settle()
-  assert.equal(roomOf(bob)?.panels.length, 0, 'a tile with a made-up id is not drawn')
+  assert.equal(sharedRoomOf(bob)?.panels.length, 0, 'a tile with a made-up id is not drawn')
 
   server.plant(shareId, 'share', { kind: 'room', rooms: [{ id: 'not-a-room', rect: {} }] })
   await settle()
-  assert.equal(roomOf(bob), null, 'a share that lists no real room holds none')
+  assert.equal(sharedRoomOf(bob), null, 'a share that lists no real room holds none')
   assert.ok(roomOf(alice), 'and none of it touches the owner')
 })
 
@@ -817,6 +852,7 @@ test('a built-in view that shows the terminal itself is drawn in a replica as a 
   const { server, alice, bob, settle, room } = await pair(t)
   await alice.engine.shareRoom('ws', room, ['bob'])
   await settle()
+  const tab = sharedTabOf(bob)!
   server.plant(bob.state.collab.shares[0]!.shareId, `room/${room}`, {
     desc: 'x',
     plugins: [],
@@ -834,10 +870,10 @@ test('a built-in view that shows the terminal itself is drawn in a replica as a 
     ],
   })
   await settle()
-  const tile = roomOf(bob)!.panels[0]!
+  const tile = sharedRoomOf(bob)!.panels[0]!
   assert.deepEqual(tile.content, { kind: 'view', view: 'core/note' })
   assert.match(String(tile.state.text), /only on alice@fund\.com's terminal/)
-  assert.equal(bob.engine.replica('ws', tile.id)?.tile, null, 'and what is typed in it goes nowhere')
+  assert.equal(bob.engine.replica(tab.id, tile.id)?.tile, null, 'and what is typed in it goes nowhere')
 })
 
 test("a plugin's views cross for a teammate without the plugin, and not for one who has it", async (t) => {
@@ -849,7 +885,7 @@ test("a plugin's views cross for a teammate without the plugin, and not for one 
     await alice.engine.shareRoom('ws', room, ['bob'])
     await settle()
     assert.deepEqual(bob.bundles, has ? [] : ['custom'])
-    assert.deepEqual(roomOf(bob)?.panels[0]?.content, { kind: 'view', view: 'custom/board' })
+    assert.deepEqual(sharedRoomOf(bob)?.panels[0]?.content, { kind: 'view', view: 'custom/board' })
     t.mock.timers.reset()
   }
 })
@@ -888,13 +924,14 @@ test('a source whose rows differ on every run is not asked for again and again b
   alice.edit(note, ['source'], 'core/prices')
   await alice.engine.shareRoom('ws', room, ['bob'])
   await settle()
-  const tile = (): Panel => roomOf(bob)!.panels[0]!
-  const panel = bob.engine.replica('ws', tile().id)!
+  const tab = sharedTabOf(bob)!
+  const tile = (): Panel => sharedRoomOf(bob)!.panels[0]!
+  const panel = bob.engine.replica(tab.id, tile().id)!
 
   // A view reads again whenever its tile is told its data changed, as useData does.
   let seen = tile().refreshedAt
   for (let reads = 0; reads < 8; reads++) {
-    const asked = bob.engine.source('ws', panel, 'core/prices', {})
+    const asked = bob.engine.source(tab.id, panel, 'core/prices', {})
     await settle()
     await asked
     if (tile().refreshedAt === seen) break
@@ -944,10 +981,11 @@ test('viewer-scoped, noStore, and write sources are refused for teammates, and a
   await alice.engine.shareRoom('ws', room, ['bob'])
   await settle()
   const shareId = bob.state.collab.shares[0]!.shareId
-  const panel = bob.engine.replica('ws', roomOf(bob)!.panels[0]!.id)!
+  const tab = sharedTabOf(bob)!
+  const panel = bob.engine.replica(tab.id, sharedRoomOf(bob)!.panels[0]!.id)!
 
   for (const blocked of ['slack/read-thread', 'slack/send', 'slack/audit']) {
-    const attempt = bob.engine.source('ws', panel, blocked, { channel: 'C1' })
+    const attempt = bob.engine.source(tab.id, panel, blocked, { channel: 'C1' })
     const rejected = assert.rejects(attempt, /not part of this room/)
     await settle()
     await rejected
@@ -966,7 +1004,8 @@ test("a tile's statement over the store is run on the owner's store, and only th
   alice.edit(note, ['sql'], 'select n from t')
   await alice.engine.shareRoom('ws', room, ['bob'])
   await settle()
-  const panel = bob.engine.replica('ws', roomOf(bob)!.panels[0]!.id)!
+  const tab = sharedTabOf(bob)!
+  const panel = bob.engine.replica(tab.id, sharedRoomOf(bob)!.panels[0]!.id)!
 
   const expected = { columns: ['n'], rows: [[1]], rowCount: 1, truncated: false }
   const own = bob.engine.query(panel, 'select n from t', 10)
@@ -998,12 +1037,14 @@ test('a room held by a terminal that is gone can still be taken back: its accoun
   const share = second.state.collab.shares[0]!
   assert.equal(share.role, 'member', 'another terminal holds it')
   assert.equal(share.ownerOnline, false)
-  assert.ok(roomOf(second), 'drawn here as a copy')
+  assert.ok(sharedRoomOf(second), 'drawn here as a copy')
 
   await second.engine.leave(share.shareId)
   await settle()
-  assert.equal(roomOf(second), null)
-  assert.equal(roomOf(bob), null, 'and gone for the teammate too, not left read-only for ever')
+  assert.equal(sharedTabOf(second), undefined)
+  assert.equal(sharedRoomOf(second), null)
+  assert.equal(sharedTabOf(bob), undefined)
+  assert.equal(sharedRoomOf(bob), null, 'and gone for the teammate too, not left read-only for ever')
   assert.deepEqual(bob.state.collab.shares, [])
 })
 
@@ -1024,7 +1065,7 @@ test('setting first and last name propagates via profile.updated, addresses shar
   assert.equal(bob.state.collab.shares[0]?.ownerFirstName, 'Alice')
   assert.equal(bob.state.collab.shares[0]?.ownerLastName, 'Jones')
 
-  const replica = roomOf(bob)!.loop
+  const replica = sharedRoomOf(bob)!.loop
   await bob.engine.message(replica.shareId!, replica.replica!.room, '@Alice Jones looks good')
   await settle()
   assert.equal(alice.chats.get(`ws/${room}`)?.at(-1)?.question, '[Bob Smith] @Alice Jones looks good')
@@ -1035,7 +1076,8 @@ test('an update_room handoff from Central or Orb injects the prompt into a share
   await alice.engine.shareRoom('ws', room, ['bob'])
   await settle()
 
-  const replica = roomOf(bob)!.loop
+  const tab = sharedTabOf(bob)!
+  const replica = sharedRoomOf(bob)!.loop
   const prepared = prepareRoomUpdate(
     replica,
     {
@@ -1063,7 +1105,7 @@ test('an update_room handoff from Central or Orb injects the prompt into a share
   await settle()
   assert.equal(await reply, `answer to: [bob@fund.com] ${injected}`)
   assert.deepEqual(alice.prompts, [`[bob@fund.com] ${injected}`])
-  assert.deepEqual(bob.filed.get(`ws/${replica.id}`), [
+  assert.deepEqual(bob.filed.get(`${tab.id}/${replica.id}`), [
     {
       at: 99,
       question: `[bob@fund.com] ${injected}`,
@@ -1110,9 +1152,10 @@ test('team-chat messages sync both ways, stamp the authenticated sender, and pre
   await alice.engine.shareRoom('ws', made.loop.id, ['bob'])
   await settle()
 
-  const bobReplica = roomOf(bob)!
+  const bobTab = sharedTabOf(bob)!
+  const bobReplica = sharedRoomOf(bob)!
   const bobPanel = bobReplica.panels[0]!
-  const target = bob.engine.replica('ws', bobPanel.id)!
+  const target = bob.engine.replica(bobTab.id, bobPanel.id)!
 
   // Bob sends a new message; even if client JSON tries to spoof Alice's email, Alice's terminal stamps Bob's verified identity.
   bob.engine.set(target, ['messages', 'm2'], {
@@ -1160,4 +1203,160 @@ test('team-chat messages sync both ways, stamp the authenticated sender, and pre
   await alice.engine.stopSharing(shareId)
   await settle()
   assert.equal(alice.state.loops.ws!.closed?.[0]?.loop.shareId, undefined)
+})
+
+test('each new shared room creates a dedicated tab ("Shared", "Shared 2", "Shared 3") and preserves recipient rename/color across syncs', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const server = fakeAccount()
+  const m1 = withLoopAsked(NO_LOOPS, { desc: 'NVDA', brief: '', plugins: [], skills: [] }, 1000)
+  const p1 = placeFramed(
+    { ...EMPTY_GRID, size: DEFAULT_SIZE },
+    { content: { kind: 'view', view: 'core/note' }, state: { text: 'room 1' }, loop: m1.loop.id, size: 'quarter' },
+  )
+  const m2 = withLoopAsked(m1.loops, { desc: 'MSFT', brief: '', plugins: [], skills: [] }, 1001)
+  const p2 = placeFramed(p1.grid, {
+    content: { kind: 'view', view: 'core/note' },
+    state: { text: 'room 2' },
+    loop: m2.loop.id,
+    size: 'quarter',
+  })
+  const m3 = withLoopAsked(m2.loops, { desc: 'AAPL', brief: '', plugins: [], skills: [] }, 1002)
+  const p3 = placeFramed(p2.grid, {
+    content: { kind: 'view', view: 'core/note' },
+    state: { text: 'room 3' },
+    loop: m3.loop.id,
+    size: 'quarter',
+  })
+  const alice = terminal(server, 'alice', 'alice@fund.com', {
+    grids: { ws: { 1: p3.grid } },
+    loops: { ws: m3.loops },
+  })
+  const bob = terminal(server, 'bob', 'bob@fund.com', {
+    grids: { ws: { 1: { ...EMPTY_GRID, size: DEFAULT_SIZE } } },
+    loops: { ws: NO_LOOPS },
+  })
+  server.befriend('alice', 'bob')
+  const settle = async (): Promise<void> => {
+    for (let i = 0; i < 12; i++) {
+      t.mock.timers.tick(300)
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+  }
+  await alice.connect()
+  await bob.connect()
+  await settle()
+
+  await alice.engine.shareRoom('ws', m1.loop.id, ['bob'])
+  await settle()
+  await alice.engine.shareRoom('ws', m2.loop.id, ['bob'])
+  await settle()
+  await alice.engine.shareRoom('ws', m3.loop.id, ['bob'])
+  await settle()
+
+  const sharedTabs = bob.state.workspaces.filter((one) => one.replica)
+  assert.deepEqual(
+    sharedTabs.map((one) => one.name),
+    ['Shared', 'Shared 2', 'Shared 3'],
+  )
+  assert.ok(sharedTabs.every((one) => one.replicaKind === 'room'))
+  assert.equal(bob.state.loops.ws?.list.length, 0, "none of the shared rooms landed on Bob's own tab")
+  assert.equal(roomOf(bob, sharedTabs[0]!.id)?.panels[0]?.state.text, 'room 1')
+  assert.equal(roomOf(bob, sharedTabs[1]!.id)?.panels[0]?.state.text, 'room 2')
+  assert.equal(roomOf(bob, sharedTabs[2]!.id)?.panels[0]?.state.text, 'room 3')
+
+  // Recipient renames and colors "Shared 2": subsequent owner edits must keep the recipient's tab name and color.
+  const secondTabId = sharedTabs[1]!.id
+  bob.mutate((s) => ({
+    ...s,
+    workspaces: s.workspaces.map((w) => (w.id === secondTabId ? { ...w, name: 'MSFT Room', color: '#1d4ed8' } : w)),
+  }))
+  alice.edit(p2.element.id, ['text'], 'room 2 updated')
+  await settle()
+  const updatedSecond = bob.state.workspaces.find((w) => w.id === secondTabId)!
+  assert.equal(updatedSecond.name, 'MSFT Room')
+  assert.equal(updatedSecond.color, '#1d4ed8')
+  assert.equal(roomOf(bob, secondTabId)?.panels[0]?.state.text, 'room 2 updated')
+
+  // Leaving the first share removes its "Shared" tab and switches current tab back to own tab if viewing it.
+  const firstShareId = sharedTabs[0]!.shareId!
+  bob.mutate((s) => ({ ...s, currentWorkspaceId: sharedTabs[0]!.id }))
+  await bob.engine.leave(firstShareId)
+  await settle()
+  assert.equal(bob.state.currentWorkspaceId, 'ws')
+  assert.deepEqual(
+    bob.state.workspaces.filter((one) => one.replica).map((one) => one.name),
+    ['MSFT Room', 'Shared 3'],
+  )
+
+  // Sharing room 1 again creates a new tab taking the lowest free name ("Shared").
+  await alice.engine.shareRoom('ws', m1.loop.id, ['bob'])
+  await settle()
+  assert.deepEqual(
+    bob.state.workspaces.filter((one) => one.replica).map((one) => one.name),
+    ['MSFT Room', 'Shared 3', 'Shared'],
+  )
+})
+
+test('a legacy room replica sitting on the recipient own tab migrates cleanly to its Shared tab without duplicates', async (t) => {
+  const { server, alice, bob, settle, room } = await pair(t)
+  await alice.engine.shareRoom('ws', room, ['bob'])
+  await settle()
+  const shareId = bob.state.collab.shares[0]!.shareId
+
+  // Simulate restarting on the upgraded app with a legacy persisted replica room on Bob's own tab 'ws'.
+  const legacyRoom = sharedRoomOf(bob)!
+  const legacyTabId = sharedTabOf(bob)!.id
+  const legacyGrids = bob.state.grids[legacyTabId]!
+  const legacyLoops = bob.state.loops[legacyTabId]!
+  bob.disconnect()
+  const upgradedBob = terminal(
+    server,
+    'bob',
+    'bob@fund.com',
+    { grids: { ws: legacyGrids }, loops: { ws: legacyLoops } },
+    'client-bob',
+  )
+  assert.equal(roomOf(upgradedBob, 'ws')?.loop.shareId, shareId)
+  assert.equal(sharedTabOf(upgradedBob), undefined)
+
+  // Connecting pulls the share part and migrates the room onto its dedicated Shared tab, clearing 'ws'.
+  await upgradedBob.connect()
+  await settle()
+  const migratedTab = sharedTabOf(upgradedBob, shareId)
+  assert.ok(migratedTab, 'Shared tab created on reconnect')
+  assert.equal(migratedTab.name, 'Shared')
+  assert.equal(roomOf(upgradedBob, 'ws'), null, 'stale copy on own tab was removed')
+  assert.equal(roomOf(upgradedBob, migratedTab.id)?.loop.replica?.room, legacyRoom.loop.replica?.room)
+  assert.equal(roomOf(upgradedBob, migratedTab.id)?.panels[0]?.state.text, 'first')
+})
+
+test('a shared room closed before the recipient syncs does not create an empty Shared tab until reopened', async (t) => {
+  const { server, alice, settle, room } = await pair(t)
+  await alice.engine.shareRoom('ws', room, ['bob'])
+  await settle()
+  const shareId = alice.state.loops.ws!.list[0]!.shareId!
+
+  // Simulate a new member connecting after the owner has closed the shared room (rooms: []).
+  const carol = terminal(server, 'carol', 'carol@fund.com', {
+    grids: { ws: { 1: { ...EMPTY_GRID, size: DEFAULT_SIZE } } },
+    loops: { ws: NO_LOOPS },
+  })
+  server.befriend('alice', 'carol')
+  await alice.engine.shareRoom('ws', room, ['bob', 'carol'])
+  server.plant(shareId, 'share', { kind: 'room', rooms: [], acks: {} })
+  await carol.connect()
+  await settle()
+  assert.equal(sharedTabOf(carol, shareId), undefined, 'no empty Shared tab created for a closed room')
+
+  // When the room is open again, the Shared tab is created and holds the room.
+  server.plant(shareId, 'share', {
+    kind: 'room',
+    rooms: [{ id: room, rect: { x: 0, y: 0, w: 8, h: 6 }, z: 0, mode: 'tiled' }],
+    acks: {},
+  })
+  await settle()
+  const carolTab = sharedTabOf(carol, shareId)
+  assert.ok(carolTab, 'Shared tab created once the room is open')
+  assert.equal(carolTab.name, 'Shared')
+  assert.equal(roomOf(carol, carolTab.id)?.loop.replica?.room, room)
 })

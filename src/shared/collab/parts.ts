@@ -637,7 +637,19 @@ export function replicaPanel(grids: Record<number, Grid>, loops: Loops, id: stri
   return null
 }
 
-/** The tab a shared tab is drawn as on a teammate's terminal: one id for the share, whoever asks. */
+/** The tab a shared room or shared tab is drawn as on a teammate's terminal: one id for the share, whoever asks. */
 export function replicaTabId(shareId: string): string {
   return `shared-${shareId}`
+}
+
+/**
+ * Picks the next unused tab name for a newly received shared room: `"Shared"`, then `"Shared 2"`,
+ * `"Shared 3"`, etc. (case-insensitive collision check against existing tabs).
+ */
+export function nextSharedTabName(workspaces: readonly Pick<Workspace, 'name'>[]): string {
+  const taken = new Set(workspaces.map((one) => one.name.trim().toLowerCase()))
+  if (!taken.has('shared')) return 'Shared'
+  let n = 2
+  while (taken.has(`shared ${n}`)) n += 1
+  return `Shared ${n}`
 }

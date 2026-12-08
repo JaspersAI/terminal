@@ -8,7 +8,7 @@ import {
   type ReactElement,
 } from 'react'
 import { WORKSPACE_NAME_MAX, type Workspace } from '../../../shared/state'
-import { personName, tabSharing } from '../../../shared/collab/collab'
+import { isSharedRoomTab, personName, tabSharing } from '../../../shared/collab/collab'
 import {
   formatTabLabel,
   newTabButtonStyle,
@@ -129,13 +129,13 @@ export function TabBar({ workspaces, currentId }: Props): ReactElement {
   const perTabWidth = fillsBar ? Math.floor(available / count) : naturalWidth
   const remainderPx = fillsBar ? Math.max(0, available - perTabWidth * count) : 0
 
-  function onTabPointerDown(event: ReactPointerEvent<HTMLDivElement>, tab: Workspace): void {
+  function onTabPointerDown(event: ReactPointerEvent<HTMLDivElement>, tab: Workspace, canRename: boolean): void {
     if (event.button !== 0 || renamingId === tab.id) return
     const now = Date.now()
     if (lastClickRef.current && lastClickRef.current.id === tab.id && now - lastClickRef.current.at < 350) {
       lastClickRef.current = null
       dragRef.current = null
-      startRename(tab)
+      if (canRename) startRename(tab)
       return
     }
     lastClickRef.current = { id: tab.id, at: now }
@@ -231,8 +231,10 @@ export function TabBar({ workspaces, currentId }: Props): ReactElement {
       {workspaces.map((tab, index) => {
         const active = tab.id === currentId
         const isRenaming = renamingId === tab.id
-        /** Whose tab this is, when it is a copy of a teammate's. */
+        /** Whose tab or room this is, when it is a copy of a teammate's. */
         const ownerShare = tab.replica ? collab.shares.find((one) => one.shareId === tab.shareId) : undefined
+        const isRoomTab = isSharedRoomTab(tab, ownerShare)
+        const canRename = !tab.replica || isRoomTab
         const owner = tab.replica
           ? ownerShare
             ? personName({
@@ -252,18 +254,18 @@ export function TabBar({ workspaces, currentId }: Props): ReactElement {
             data-tab-id={tab.id}
             data-active={active}
             data-tab-color={tab.color ?? undefined}
-            title={owner ? `${tab.name} · ${owner}'s tab, shared with you` : tab.name}
+            title={owner ? `${tab.name} · ${owner}'s ${isRoomTab ? 'room' : 'tab'}, shared with you` : tab.name}
             style={{
               width: `${tabW}px`,
               backgroundColor: swatch.backgroundColor,
               color: swatch.color,
               borderColor: swatch.borderColor,
             }}
-            onPointerDown={(event) => onTabPointerDown(event, tab)}
+            onPointerDown={(event) => onTabPointerDown(event, tab, canRename)}
             onPointerMove={(event) => onTabPointerMove(event, tab)}
             onPointerUp={(event) => onTabPointerUp(event, tab)}
-            // A teammate's tab carries the name its owner gave it.
-            onDoubleClick={() => (tab.replica ? undefined : startRename(tab))}
+            // A teammate's shared tab carries the name its owner gave it; a shared room's tab can be renamed locally.
+            onDoubleClick={() => (canRename ? startRename(tab) : undefined)}
             onContextMenu={(event) => onTabContextMenu(event, tab)}
             className="flex h-5 shrink-0 cursor-pointer items-center justify-center rounded-b-md border-x border-b px-2 font-sans text-[10px] leading-none font-normal transition-colors"
           >
@@ -440,7 +442,7 @@ export function TabBar({ workspaces, currentId }: Props): ReactElement {
           {menu.showingShare && (
             <div data-tab-share-panel className="border-y border-border px-3 py-2 text-[11px]">
               <SharePanel
-                what="tab"
+                what={isSharedRoomTab(menuTab, menuSharing?.share) ? 'room' : 'tab'}
                 sharing={menuSharing}
                 share={(members) => dispatch({ type: 'tab.share', id: menuTab.id, members })}
                 stop={() => dispatch({ type: 'tab.unshare', id: menuTab.id })}
