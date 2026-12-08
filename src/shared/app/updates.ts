@@ -140,3 +140,91 @@ export function refusedMessage(reason: string): string {
 export function restartOffer(info: UpdateInfo): string | null {
   return info.status === 'ready' && info.available ? `Restart to update to ${info.available}` : null
 }
+
+export interface UpdateRequiredBanner {
+  /** Changes when the blocked connections or available versions change, so a dismissed banner reappears once an update is ready. */
+  key: string
+  /** Sorted connection ids currently blocked on a retired/unsupported endpoint. */
+  connections: string[]
+  /** One-line plain-English explanation shown in the banner. */
+  message: string
+  /** Primary app-update action to offer, if any. */
+  appAction: 'restart' | 'check' | null
+  /** Button label for `appAction`, if any. */
+  appActionLabel: string | null
+  /** Whether to offer a button opening Settings > Plugins. */
+  showPluginsAction: boolean
+}
+
+export interface UpdateBannerInput {
+  connections: Record<string, { id: string; plugin: string; status: string; updateRequired?: boolean }>
+  plugins: Record<string, { id: string; install: { updatable: boolean; available?: string | null } | null }>
+  updates: UpdateInfo
+}
+
+/**
+ * Workspace banner when one or more MCP connections stopped on a retired/unsupported endpoint.
+ * Computed from live state so it upgrades automatically from "Check for updates" to "Restart to
+ * update" as soon as an app or plugin update finishes staging.
+ */
+export function updateRequiredBanner({
+  connections,
+  plugins,
+  updates,
+}: UpdateBannerInput): UpdateRequiredBanner | null {
+  const blocked = Object.values(connections)
+    .filter((c) => c.status === 'error' && c.updateRequired === true)
+    .sort((a, b) => a.id.localeCompare(b.id))
+  if (blocked.length === 0) return null
+
+  const ids = blocked.map((c) => c.id)
+  const subject =
+    ids.length === 1
+      ? ids[0]!
+      : ids.length === 2
+        ? `${ids[0]} and ${ids[1]}`
+        : `${ids[0]}, ${ids[1]}, and ${ids.length - 2} more`
+  const verb = ids.length === 1 ? 'needs' : 'need'
+  const reason = ids.length === 1 ? 'its endpoint is no longer reachable' : 'their endpoints are no longer reachable'
+
+  const affectedPlugins = [...new Set(blocked.map((c) => c.plugin))]
+  const availablePlugin = affectedPlugins
+    .map((id) => ({ id, version: plugins[id]?.install?.available ?? null }))
+    .find((entry): entry is { id: string; version: string } => Boolean(entry.version))
+  const hasUpdatablePlugin = affectedPlugins.some((id) => plugins[id]?.install?.updatable === true)
+
+  let message: string
+  let appAction: 'restart' | 'check' | null = null
+  let appActionLabel: string | null = null
+
+  if (updates.status === 'ready' && updates.available) {
+    appAction = 'restart'
+    appActionLabel = `Restart to update to ${updates.available}`
+    message = `${subject} ${verb} an update — ${reason}. Restart to update Jaspers to ${updates.available}.`
+  } else if (updates.status === 'downloading' && updates.available) {
+    message = `${subject} ${verb} an update — ${reason}. Downloading Jaspers ${updates.available}…`
+  } else if (updates.status === 'checking') {
+    message = `${subject} ${verb} an update — ${reason}. Checking for Jaspers updates…`
+  } else if (availablePlugin) {
+    if (updates.supported) {
+      appAction = 'check'
+      appActionLabel = 'Check for updates'
+    }
+    message = `${subject} ${verb} an update — ${reason}. Update the ${availablePlugin.id} plugin to ${availablePlugin.version} in Settings > Plugins.`
+  } else {
+    if (updates.supported) {
+      appAction = 'check'
+      appActionLabel = 'Check for updates'
+    }
+    message = `${subject} ${verb} an update — ${reason}. Update Jaspers Terminal or the plugin in Settings > Plugins.`
+  }
+
+  const showPluginsAction = Boolean(availablePlugin) || hasUpdatablePlugin || appAction === null
+  const key = [
+    ids.join(','),
+    updates.status === 'ready' ? `app:${updates.available ?? ''}` : '',
+    availablePlugin ? `plugin:${availablePlugin.id}@${availablePlugin.version}` : '',
+  ].join('|')
+
+  return { key, connections: ids, message, appAction, appActionLabel, showPluginsAction }
+}

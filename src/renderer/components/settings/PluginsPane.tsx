@@ -417,6 +417,7 @@ function ConnectionBlock({
   connection: ShownConnection
   onFail: (message: string | null) => void
 }): ReactElement {
+  const updates = useAppState((s) => s.updates)
   const { id, status, tools } = connection
   const name = id.slice(id.indexOf('/') + 1)
 
@@ -434,7 +435,9 @@ function ConnectionBlock({
         <span className="shrink-0 text-muted-foreground">
           {connection.transport === 'http' ? 'Streamable HTTP' : 'stdio'}
         </span>
-        <span className={`shrink-0 ${STATUS_COLOR[status]}`}>{STATUS[status]}</span>
+        <span className={`shrink-0 ${STATUS_COLOR[status]}`}>
+          {connection.updateRequired ? 'Update required' : STATUS[status]}
+        </span>
         <div className="ml-auto flex shrink-0 gap-1.5">
           {status === 'needs-auth' && (
             <button type="button" onClick={() => act({ type: 'connection.authorize', id })} className={BUTTON}>
@@ -446,6 +449,20 @@ function ConnectionBlock({
               Sign in with Jaspers
             </button>
           )}
+          {connection.updateRequired && updates.status === 'ready' && (
+            <button type="button" onClick={() => act({ type: 'updates.install' })} className={BUTTON}>
+              Restart to update
+            </button>
+          )}
+          {connection.updateRequired &&
+            updates.supported &&
+            updates.status !== 'ready' &&
+            updates.status !== 'checking' &&
+            updates.status !== 'downloading' && (
+              <button type="button" onClick={() => act({ type: 'updates.check' })} className={BUTTON}>
+                Check for updates
+              </button>
+            )}
           <button type="button" onClick={() => act({ type: 'connection.reconnect', id })} className={BUTTON}>
             Reconnect
           </button>
