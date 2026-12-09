@@ -710,6 +710,7 @@ test('the rules tell the assistant to run quick single shell commands with run_s
   assert.match(ROUTER_RULES, /stop doing the work in Central and hand it off with create_room/i)
   for (const rules of [ROUTER_RULES, LOOP_RULES, loopRules(false)]) {
     assert.match(rules, /when run_shell is not in your tools[^.]*Settings > Pro mode/)
+    assert.match(rules, /export_file.*run_shell heredocs/i)
   }
   for (const rules of [LOOP_RULES, loopRules(false)]) {
     assert.match(rules, /scrape, download, or process files into the folder.*run_shell/i)

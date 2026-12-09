@@ -18,7 +18,7 @@ import {
   type Approval,
 } from '../../../shared/app/pro-mode'
 import { askUser } from '../../actions'
-import { jaspersHome } from '../../home'
+import { jaspersHome, shellRoot } from '../../home'
 import { getState } from '../../state'
 import { allowTaskCommand, taskAllows } from '../../tasks/tasks'
 import { TASK_PRO_MODE_OFF } from '../../../shared/tasks/tasks'
@@ -217,7 +217,7 @@ function asCommand(value: unknown): string {
 
 /** Where every command runs: the app's own shell folder, made if it is not there. Nothing else is offered. */
 async function shellFolder(): Promise<string> {
-  const folder = path.join(jaspersHome(), 'shell')
+  const folder = shellRoot()
   await fsp.mkdir(folder, { recursive: true })
   return folder
 }
