@@ -41,6 +41,11 @@ export function packageCacheRoot(): string {
   return path.join(jaspersHome(), '.packages')
 }
 
+/** Where shell commands run and exported files land: `~/Jaspers/shell`. */
+export function shellRoot(): string {
+  return path.join(jaspersHome(), 'shell')
+}
+
 /** Where plugin folders are read from. Created on demand so the folder is findable. */
 export function pluginRoots(): string[] {
   const home = homePluginsRoot()

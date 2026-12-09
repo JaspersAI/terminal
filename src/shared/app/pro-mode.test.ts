@@ -346,6 +346,7 @@ test('approval prompts, tool descriptions, and folder hints match the platform a
   )
 
   assert.match(runShellDescription('darwin', true), /only place it can write/)
+  assert.match(runShellDescription('darwin', true), /export_file/)
   assert.match(runShellDescription('darwin', true), /create_room.*extensive or multi-step.*cluttering Central/i)
   assert.match(runShellDescription('darwin', true), /Never attempt to bypass this confinement/)
   assert.match(runShellDescription('darwin', true), /browser cookie stores, session files, or OS credentials/)

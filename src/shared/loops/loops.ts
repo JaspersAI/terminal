@@ -1239,6 +1239,7 @@ export const ORCHESTRATOR_TOOLS: readonly string[] = [
   'open_settings',
   'read_room',
   'search_rooms',
+  'export_file',
   'run_shell',
 ]
 
