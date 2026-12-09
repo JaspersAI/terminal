@@ -8,9 +8,10 @@ import {
   answered,
   awayOn,
   beginAsk,
+  centralHeard,
+  centralSeeded,
+  centralSettled,
   dismissed,
-  failed,
-  heard,
   over,
   sent,
   shownOn,
@@ -94,9 +95,12 @@ function emitStore(patch: Partial<CentralStore>): void {
 function subscribeCentral(listener: () => void): () => void {
   if (!listeningEvents && typeof window !== 'undefined' && window.app?.agent) {
     listeningEvents = true
+    const endedRuns = new Set<string>()
     window.app.agent.onEvent((event) => {
-      const isCentralRun = store.live.some((one) => one.runId === event.runId && !one.handed)
-      const nextLive = heard(store.live, event)
+      if (event.kind === 'done' || event.kind === 'failed' || event.kind === 'stopped') endedRuns.add(event.runId)
+      const matched = store.live.find((one) => one.runId === event.runId)
+      const isCentralRun = matched !== undefined && !matched.handed
+      const nextLive = centralHeard(store.live, event)
       if (isCentralRun && event.kind === 'done' && event.text.trim()) {
         const clearOrbDraft = orbDraftText !== null && store.draft === orbDraftText
         if (clearOrbDraft) orbDraftText = null
@@ -113,10 +117,28 @@ function subscribeCentral(listener: () => void): () => void {
           ...(clearOrbDraft ? { draft: '' } : {}),
           responsePreview: firstLineOf(event.message),
         })
-      } else {
+      } else if (matched !== undefined && event.kind === 'stopped') {
+        const clearOrbDraft = orbDraftText !== null && store.draft === orbDraftText
+        if (clearOrbDraft) orbDraftText = null
+        emitStore({
+          live: nextLive,
+          ...(clearOrbDraft ? { draft: '' } : {}),
+        })
+        void reread(false)
+      } else if (nextLive !== store.live) {
         emitStore({ live: nextLive })
       }
     })
+    void window.app.agent
+      .running()
+      .then((runs) => {
+        const seeded = centralSeeded(store.live, runs, endedRuns)
+        endedRuns.clear()
+        if (seeded !== store.live) emitStore({ live: seeded })
+      })
+      .catch(() => {
+        endedRuns.clear()
+      })
   }
   listeners.add(listener)
   return () => listeners.delete(listener)
@@ -195,6 +217,7 @@ export function syncCentralSaid(said: string): void {
  * Central processes the request, then transitions to the first line of the response preview.
  */
 export async function askCentral(text: string, options?: { fromOrb?: boolean }): Promise<void> {
+  if (workingOn(store.live, CENTRAL_CHAT)) return
   emitStore({ error: null, responsePreview: null })
   if (/^\/clear\s*$/i.test(text.trim())) {
     clearCentralStore()
@@ -218,19 +241,20 @@ export async function askCentral(text: string, options?: { fromOrb?: boolean }):
     console.log('[agent]', reply)
     const clearOrbDraft = orbDraftText !== null && store.draft === orbDraftText
     if (clearOrbDraft) orbDraftText = null
+    const nextLive = centralSettled(store.live, name, reply, null)
     emitStore({
-      live: answered(store.live, name, reply),
+      live: nextLive,
       ...(clearOrbDraft ? { draft: '' } : {}),
       ...(reply.trim() ? { responsePreview: firstLineOf(reply) } : {}),
     })
-    if (!reply) void reread(false)
+    if (!reply && nextLive !== store.live) void reread(false)
   } catch (err) {
     const msg = errorMessage(err)
     noteConnectivityFailure(msg)
     const clearOrbDraft = orbDraftText !== null && store.draft === orbDraftText
     if (clearOrbDraft) orbDraftText = null
     emitStore({
-      live: failed(store.live, name, msg),
+      live: centralSettled(store.live, name, '', msg),
       ...(clearOrbDraft ? { draft: '' } : {}),
       responsePreview: firstLineOf(msg),
     })
@@ -238,6 +262,7 @@ export async function askCentral(text: string, options?: { fromOrb?: boolean }):
 }
 
 export function clearCentralStore(): void {
+  if (workingOn(store.live, CENTRAL_CHAT)) return
   orbDraftText = null
   emitStore({ earlier: [], live: [], error: null, responsePreview: null })
   void window.app.agent.clear().catch(() => undefined)
@@ -279,7 +304,7 @@ async function finishVoice(source: 'orb' | 'command'): Promise<void> {
   console.log('[voice] heard:', text)
   // Always populate the command line with the user's transcribed words.
   emitStore({ voice: 'idle', draft: text, responsePreview: null })
-  if (source === 'orb') {
+  if (source === 'orb' && !workingOn(store.live, CENTRAL_CHAT)) {
     // Orb auto-submits while keeping the transcribed text visible in the command line until answered.
     void askCentral(text, { fromOrb: true })
   }
@@ -298,7 +323,7 @@ export function toggleVoice(source: 'orb' | 'command' = 'command'): void {
     else emitStore({ voice: 'idle' })
     return
   }
-  if (store.voice !== 'idle') return
+  if (store.voice !== 'idle' || workingOn(store.live, CENTRAL_CHAT)) return
   pressed = true
   voiceSource = source
   void attemptVoice(async () => {
@@ -352,10 +377,10 @@ export function cancelVoice(): void {
 export function useRequest() {
   const snap = useSyncExternalStore(subscribeCentral, getCentral)
   const { draft, responsePreview, voice, error, live, earlier, sequence, effortOverride } = snap
-  const busy = voice !== 'idle'
   const shown = useMemo(() => shownOn(live, CENTRAL_CHAT), [live])
   const away = useMemo(() => awayOn(live, CENTRAL_CHAT), [live])
   const working = workingOn(live, CENTRAL_CHAT)
+  const busy = voice !== 'idle' || working
   const phase: Phase = voice !== 'idle' ? voice : working ? 'thinking' : 'idle'
 
   const dismiss = useCallback((): void => {

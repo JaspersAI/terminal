@@ -18,6 +18,8 @@ export interface Live {
   controller: AbortController
   /** The name the window that sent it gave it. */
   ask?: string
+  /** True for interactive Central runs, distinct from room runs and background/manual scheduled tasks. */
+  central?: true
   /** For a loop's own run: the chat it is on, the loop, and the tile its events and its asks show on. */
   tile?: Tile
 }
@@ -90,13 +92,16 @@ export function begin(
   request: string,
   ask?: string,
   tile?: Tile,
+  central?: boolean,
 ): Live {
   const runId = `run${++runSeq}`
+  const isCentral = central === true && !tile
   const entry: Live = {
     runId,
     origin,
     controller: new AbortController(),
     ...(ask === undefined ? {} : { ask }),
+    ...(isCentral ? { central: true as const } : {}),
     ...(tile ? { tile } : {}),
   }
   const wasEmpty = live.size === 0
@@ -113,6 +118,7 @@ export function begin(
     workspaceId,
     label,
     ...(ask === undefined ? {} : { ask }),
+    ...(isCentral ? { central: true as const, request: mask(request, knownSecrets()) } : {}),
     ...(tile ? shownOn(tile, request) : {}),
   })
   return entry
@@ -207,15 +213,17 @@ export function running(): {
   runId: string
   origin: AgentOrigin
   ask?: string
+  central?: true
   workspaceId?: string
   loop?: string
   on?: string
   request?: string
 }[] {
-  return [...live.values()].map(({ runId, origin, ask, tile }) => ({
+  return [...live.values()].map(({ runId, origin, ask, central, tile }) => ({
     runId,
     origin,
     ...(ask === undefined ? {} : { ask }),
+    ...(central ? { central: true as const, request: mask(requests.get(runId) ?? '', knownSecrets()) } : {}),
     ...(tile ? shownOn(tile, requests.get(runId) ?? '') : {}),
   }))
 }
