@@ -68,7 +68,21 @@ win:
     endpoint: https://eus.codesigning.azure.net
     codeSigningAccountName: signing-jaspers
     certificateProfileName: jaspers-terminal
+  # Sign the remaining unsigned Electron runtime DLLs (and any unpacked native .node addons) alongside
+  # all .exe files so every installed PE binary carries a valid Authenticode signature (Microsoft Store
+  # Policy 10.2.9). d3dcompiler_47.dll and dxil.dll already ship signed by Microsoft and are kept intact:
+  # electron-builder checks positive signExts patterns before `!` exclusions, so listing the unsigned
+  # DLLs explicitly avoids overwriting Microsoft's signatures.
+  signExts:
+    - dxcompiler.dll
+    - ffmpeg.dll
+    - vk_swiftshader.dll
+    - vulkan-1.dll
+    - .node
 # One-click and per-user, the defaults: an update installs without asking for an administrator.
 nsis:
   artifactName: Jaspers-Terminal-Setup-${version}.${ext}
+  # Match Windows Installed Apps DisplayName to productName without appending the version suffix;
+  # NSIS registers DisplayVersion separately.
+  uninstallDisplayName: '${productName}'
   license: build/license.txt
