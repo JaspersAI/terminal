@@ -169,6 +169,7 @@ export async function userRequest({
     shown,
     ask,
     tile && { chat, loop: tile.loop, place: tile.place },
+    chat === CENTRAL_CHAT && task === undefined,
   )
   goesOn(thread)
   const era = eraOf(thread)

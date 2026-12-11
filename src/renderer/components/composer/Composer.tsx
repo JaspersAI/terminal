@@ -14,6 +14,7 @@ import { formatAsOf } from '../../../shared/tasks/tasks'
 import { currentWorkspace, useAppState } from '../../lib/state'
 import { useEarlier, useNoticeTimer } from './conversation'
 import { useDockedChat } from './dock'
+import { centralActiveLine, CENTRAL_RUNNING_PLACEHOLDER } from './live'
 import { PHASE_TEXT } from './phase'
 import { QuestionField } from './QuestionField'
 import { firstLineOf, useRequest } from './request'
@@ -70,13 +71,12 @@ export function Composer(): ReactElement {
 
   const latestLive = shown[shown.length - 1]
   const voiceStatus = phase !== 'idle' && phase !== 'thinking' ? PHASE_TEXT[phase] : null
-  const liveStep = latestLive?.working
-    ? (latestLive.steps[latestLive.steps.length - 1] ?? (latestLive.answer ? firstLineOf(latestLive.answer) : null))
-    : null
+  const liveStep = centralActiveLine(shown, firstLineOf)
+  const placeholder = working ? CENTRAL_RUNNING_PLACEHOLDER : 'command the terminal from here'
 
   // In 1-line collapsed mode, when `draft === ''`, display the first line of the processed response
   // (or active voice/step status) in alternating italic/muted response style. Clicking or typing
-  // clears the preview immediately so the user types fresh.
+  // clears the preview immediately when idle so the user types fresh.
   const previewText =
     draft === ''
       ? (voiceStatus ??
@@ -173,6 +173,7 @@ export function Composer(): ReactElement {
           <div
             data-command-line-box
             onClick={() => {
+              if (busy) return
               if (showingPreview) clearResponsePreview()
               inputRef.current?.focus()
             }}
@@ -209,42 +210,49 @@ export function Composer(): ReactElement {
                     name="prompt"
                     disabled={busy}
                     value={draft}
-                    placeholder="command the terminal from here"
+                    placeholder={placeholder}
                     aria-label="Command the terminal from here"
                     autoComplete="off"
                     spellCheck={false}
                     onPointerDown={() => {
-                      if (showingPreview) clearResponsePreview()
+                      if (!busy && showingPreview) clearResponsePreview()
                     }}
                     onKeyDown={onKeyDown}
                     onChange={(event) => setDraft(event.target.value)}
-                    className="h-4 min-w-0 flex-1 bg-transparent text-xs leading-4 text-foreground outline-none disabled:opacity-50"
+                    className="h-4 min-w-0 flex-1 bg-transparent text-xs leading-4 text-foreground outline-none disabled:cursor-not-allowed disabled:opacity-50"
                   />
                   {working && (
                     <button
                       type="button"
                       id="composer-stop"
                       aria-label="Stop"
-                      title="Working — click to stop"
+                      title="Central is running — click to stop"
                       onClick={(event) => {
                         event.stopPropagation()
                         stop()
                       }}
-                      className="progress-square flex h-4 w-4 shrink-0 items-center justify-center p-[2px]"
+                      className="flex h-4 shrink-0 items-center gap-1 border border-border bg-background px-1.5 text-[10px] leading-none font-medium text-foreground transition-colors hover:bg-muted"
                     >
-                      <span aria-hidden className="relative z-10 h-2.5 w-2.5 bg-background" />
+                      <span
+                        aria-hidden
+                        className="progress-square flex h-2.5 w-2.5 shrink-0 items-center justify-center p-[1.5px]"
+                      >
+                        <span className="relative z-10 h-1.5 w-1.5 bg-background" />
+                      </span>
+                      <span>Stop</span>
                     </button>
                   )}
                   <button
                     type="button"
                     id="central-effort-toggle"
+                    disabled={working}
                     aria-label={`Thinking effort: ${effortOverride ?? 'auto'}`}
                     title={`Thinking effort: ${effortOverride ?? 'auto'} — click to cycle (Auto → Low → Med → High), or prefix /deep or /fast`}
                     onClick={(event) => {
                       event.stopPropagation()
                       cycleEffort()
                     }}
-                    className={`flex h-4 shrink-0 items-center justify-center px-1 text-[10px] leading-none transition-colors ${
+                    className={`flex h-4 shrink-0 items-center justify-center px-1 text-[10px] leading-none transition-colors disabled:opacity-40 ${
                       effortOverride
                         ? 'border border-foreground text-foreground'
                         : 'text-muted-foreground hover:text-foreground'
@@ -265,11 +273,13 @@ export function Composer(): ReactElement {
                     title={
                       !hasVoice
                         ? 'Add a voice provider in Settings to talk'
-                        : phase === 'recording'
-                          ? 'Listening — press again to transcribe into command line'
-                          : 'Press to talk (press Enter to send)'
+                        : working
+                          ? 'Central is running — stop it before sending a new command'
+                          : phase === 'recording'
+                            ? 'Listening — press again to transcribe into command line'
+                            : 'Press to talk (press Enter to send)'
                     }
-                    disabled={!hasVoice || phase === 'transcribing'}
+                    disabled={!hasVoice || phase === 'transcribing' || working}
                     onClick={(event) => {
                       event.stopPropagation()
                       toggleVoice('command')
@@ -295,15 +305,22 @@ export function Composer(): ReactElement {
                   name="prompt"
                   disabled={busy}
                   value={showingPreview ? previewText : draft}
-                  placeholder="command the terminal from here"
+                  placeholder={placeholder}
                   aria-label="Command the terminal from here"
                   autoComplete="off"
                   spellCheck={false}
                   onPointerDown={() => {
-                    if (showingPreview) clearResponsePreview()
+                    if (!busy && showingPreview) clearResponsePreview()
                   }}
                   onKeyDown={(event) => {
-                    if (showingPreview && event.key.length === 1 && !event.metaKey && !event.ctrlKey && !event.altKey) {
+                    if (
+                      !busy &&
+                      showingPreview &&
+                      event.key.length === 1 &&
+                      !event.metaKey &&
+                      !event.ctrlKey &&
+                      !event.altKey
+                    ) {
                       clearResponsePreview()
                     }
                     onKeyDown(event)
@@ -319,7 +336,7 @@ export function Composer(): ReactElement {
                       setDraft(event.target.value)
                     }
                   }}
-                  className={`h-full min-w-0 flex-1 truncate bg-transparent text-xs leading-none outline-none disabled:opacity-50 ${
+                  className={`h-full min-w-0 flex-1 truncate bg-transparent text-xs leading-none outline-none disabled:cursor-not-allowed disabled:opacity-60 ${
                     showingPreview ? 'italic text-muted-foreground' : 'font-normal text-foreground'
                   }`}
                 />
@@ -328,26 +345,33 @@ export function Composer(): ReactElement {
                     type="button"
                     id="composer-stop"
                     aria-label="Stop"
-                    title="Working — click to stop"
+                    title="Central is running — click to stop"
                     onClick={(event) => {
                       event.stopPropagation()
                       stop()
                     }}
-                    className="progress-square flex h-4 w-4 shrink-0 items-center justify-center p-[2px]"
+                    className="flex h-4 shrink-0 items-center gap-1 border border-border bg-background px-1.5 text-[10px] leading-none font-medium text-foreground transition-colors hover:bg-muted"
                   >
-                    <span aria-hidden className="relative z-10 h-2.5 w-2.5 bg-background" />
+                    <span
+                      aria-hidden
+                      className="progress-square flex h-2.5 w-2.5 shrink-0 items-center justify-center p-[1.5px]"
+                    >
+                      <span className="relative z-10 h-1.5 w-1.5 bg-background" />
+                    </span>
+                    <span>Stop</span>
                   </button>
                 )}
                 <button
                   type="button"
                   id="central-effort-toggle"
+                  disabled={working}
                   aria-label={`Thinking effort: ${effortOverride ?? 'auto'}`}
                   title={`Thinking effort: ${effortOverride ?? 'auto'} — click to cycle (Auto → Low → Med → High), or prefix /deep or /fast`}
                   onClick={(event) => {
                     event.stopPropagation()
                     cycleEffort()
                   }}
-                  className={`flex h-4 shrink-0 items-center justify-center px-1 text-[10px] leading-none transition-colors ${
+                  className={`flex h-4 shrink-0 items-center justify-center px-1 text-[10px] leading-none transition-colors disabled:opacity-40 ${
                     effortOverride
                       ? 'border border-foreground text-foreground'
                       : 'text-muted-foreground hover:text-foreground'
@@ -368,11 +392,13 @@ export function Composer(): ReactElement {
                   title={
                     !hasVoice
                       ? 'Add a voice provider in Settings to talk'
-                      : phase === 'recording'
-                        ? 'Listening — press again to transcribe into command line'
-                        : 'Press to talk (press Enter to send)'
+                      : working
+                        ? 'Central is running — stop it before sending a new command'
+                        : phase === 'recording'
+                          ? 'Listening — press again to transcribe into command line'
+                          : 'Press to talk (press Enter to send)'
                   }
-                  disabled={!hasVoice || phase === 'transcribing'}
+                  disabled={!hasVoice || phase === 'transcribing' || working}
                   onClick={(event) => {
                     event.stopPropagation()
                     toggleVoice('command')
