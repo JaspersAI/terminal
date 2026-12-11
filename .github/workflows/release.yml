@@ -5,7 +5,8 @@ name: Release
 # and the zip installed Macs update from, signed with the Developer ID and notarized. Each is smoke
 # tested, then uploaded to the terminal-releases Blob store together with the feed its installed apps
 # check, and copied to the unversioned name the website's download button links to. Once both are up,
-# the tag gets a GitHub release linking the two, its notes the commits since the previous tag.
+# the tag gets a GitHub release linking the two, its notes the commits since the previous tag. With
+# the Microsoft Store's secrets set, the Store's listing is pointed at the new installer as well.
 #
 # To release: bump `version` in package.json, commit, tag that commit `v<version>`, push the tag. The
 # run's summary links the installer and the DMG. A failed job is re-run on its own, in place. Run by
@@ -70,18 +71,19 @@ jobs:
             fs.appendFileSync(process.env.GITHUB_OUTPUT, `feed=${config.url.replace(/\/$/, "")}\npublisher=${publisher}\n`)
           '
       # The installed app refuses an update whose signer is not that publisherName, so a mismatch
-      # here would refuse every update after this one. Fail the release instead.
-      - name: The installer is signed by the publisher the app expects
+      # here would refuse every update after this one, and the Microsoft Store refuses an installer
+      # that puts an unsigned executable or library on disk. Fail the release instead.
+      - name: The installer and unpacked PE binaries are signed
         shell: pwsh
         env:
           PUBLISHER: ${{ steps.app.outputs.publisher }}
         run: |
           $installer = Get-Item dist/Jaspers-Terminal-Setup-*.exe
-          $signature = Get-AuthenticodeSignature -LiteralPath $installer.FullName
-          if ($signature.Status -ne 'Valid') { throw "$($installer.Name) signature status: $($signature.Status)" }
-          $signer = $signature.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
-          if ($signer -ne $env:PUBLISHER) { throw "Signed by '$signer', but the app expects '$env:PUBLISHER'. Fix publisherName in electron-builder.yml." }
-          Write-Output "Signed by $($signature.SignerCertificate.Subject)"
+          $unpacked = Get-Item dist/win*-unpacked
+          & scripts/verify-windows-signatures.ps1 `
+            -InstallerPath $installer.FullName `
+            -UnpackedDir $unpacked.FullName `
+            -ExpectedPublisher $env:PUBLISHER
       # The installer, installed silently into a folder of its own, has to open the app, get through
       # setup, and put a view on the grid: each release is the first time that build runs on Windows.
       - name: The installed app runs
@@ -271,3 +273,104 @@ jobs:
           } > "$RUNNER_TEMP/notes.md"
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md"
           echo "**GitHub release:** $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$GITHUB_REF_NAME" >> "$GITHUB_STEP_SUMMARY"
+
+  # The Store's listing is an unpackaged installer taken from a URL, so a release is that URL changed
+  # to this version's installer and the draft sent for certification. A secret cannot be read in a
+  # job's `if`, so the first step looks: until all five are set, the job says so and passes. The first
+  # submission is made by hand in Partner Center; docs/development.md, Releasing and updates.
+  microsoft-store:
+    needs: [windows]
+    if: github.ref_type == 'tag'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check Microsoft Store secrets
+        id: config
+        shell: bash
+        env:
+          AZURE_AD_TENANT_ID: ${{ secrets.AZURE_AD_TENANT_ID }}
+          AZURE_AD_APPLICATION_CLIENT_ID: ${{ secrets.AZURE_AD_APPLICATION_CLIENT_ID }}
+          AZURE_AD_APPLICATION_SECRET: ${{ secrets.AZURE_AD_APPLICATION_SECRET }}
+          SELLER_ID: ${{ secrets.SELLER_ID }}
+          STORE_PRODUCT_ID: ${{ secrets.STORE_PRODUCT_ID }}
+        run: |
+          missing=()
+          for name in AZURE_AD_TENANT_ID AZURE_AD_APPLICATION_CLIENT_ID AZURE_AD_APPLICATION_SECRET SELLER_ID STORE_PRODUCT_ID; do
+            if [ -z "${!name}" ]; then
+              missing+=("$name")
+            fi
+          done
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Microsoft Store: skipped, these secrets are not set: ${missing[*]}." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        if: steps.config.outputs.enabled == 'true'
+      - uses: actions/setup-node@v7
+        if: steps.config.outputs.enabled == 'true'
+        with:
+          node-version-file: .nvmrc
+      - name: Validate Store Product ID and installer URL
+        if: steps.config.outputs.enabled == 'true'
+        shell: bash
+        env:
+          STORE_PRODUCT_ID: ${{ secrets.STORE_PRODUCT_ID }}
+          INSTALLER: ${{ needs.windows.outputs.installer }}
+        run: node scripts/msstore-update.mjs --check "$STORE_PRODUCT_ID" "$INSTALLER"
+      - name: Setup Microsoft Store CLI
+        if: steps.config.outputs.enabled == 'true'
+        uses: microsoft/microsoft-store-apppublisher@v1.1
+      - name: Configure Microsoft Store CLI
+        if: steps.config.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          AZURE_AD_TENANT_ID: ${{ secrets.AZURE_AD_TENANT_ID }}
+          AZURE_AD_APPLICATION_CLIENT_ID: ${{ secrets.AZURE_AD_APPLICATION_CLIENT_ID }}
+          AZURE_AD_APPLICATION_SECRET: ${{ secrets.AZURE_AD_APPLICATION_SECRET }}
+          SELLER_ID: ${{ secrets.SELLER_ID }}
+        run: |
+          msstore reconfigure `
+            --tenantId $env:AZURE_AD_TENANT_ID `
+            --sellerId $env:SELLER_ID `
+            --clientId $env:AZURE_AD_APPLICATION_CLIENT_ID `
+            --clientSecret $env:AZURE_AD_APPLICATION_SECRET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Prepare updated package payload
+        id: prepare
+        if: steps.config.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          STORE_PRODUCT_ID: ${{ secrets.STORE_PRODUCT_ID }}
+          INSTALLER: ${{ needs.windows.outputs.installer }}
+        run: |
+          $draftPath = Join-Path $env:RUNNER_TEMP 'msstore-draft.json'
+          $updatePath = Join-Path $env:RUNNER_TEMP 'msstore-update.json'
+          msstore submission get $env:STORE_PRODUCT_ID | Set-Content -Encoding utf8 -Path $draftPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $output = node scripts/msstore-update.mjs $draftPath $env:INSTALLER $updatePath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $output | ForEach-Object { Write-Output $_ }
+          $changed = if ($output -contains 'changed=true') { 'true' } else { 'false' }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "changed=$changed"
+      - name: Update and publish Microsoft Store submission
+        if: steps.config.outputs.enabled == 'true' && steps.prepare.outputs.changed == 'true'
+        shell: pwsh
+        env:
+          STORE_PRODUCT_ID: ${{ secrets.STORE_PRODUCT_ID }}
+          INSTALLER: ${{ needs.windows.outputs.installer }}
+        run: |
+          $updatePath = Join-Path $env:RUNNER_TEMP 'msstore-update.json'
+          msstore submission update $env:STORE_PRODUCT_ID $updatePath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          msstore submission publish $env:STORE_PRODUCT_ID
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "**Microsoft Store:** submission sent for certification with $env:INSTALLER"
+      - name: Note unchanged Microsoft Store submission
+        if: steps.config.outputs.enabled == 'true' && steps.prepare.outputs.changed != 'true'
+        shell: pwsh
+        env:
+          INSTALLER: ${{ needs.windows.outputs.installer }}
+        run: |
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "Microsoft Store: the draft already points to $env:INSTALLER, nothing submitted."
