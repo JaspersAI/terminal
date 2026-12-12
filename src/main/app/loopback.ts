@@ -21,6 +21,8 @@ export interface LoopbackOptions {
   port?: number
   /** Hostname in the redirect URL. `'localhost'` binds both `127.0.0.1` and `::1` so dual-stack browsers reach it. */
   host?: '127.0.0.1' | 'localhost'
+  /** Called right as the browser returns to `/callback` so the app can snap back to the foreground. */
+  onReturn?: () => void
 }
 
 export async function openLoopback(timeoutMs = FLOW_TIMEOUT_MS, options: LoopbackOptions = {}): Promise<Loopback> {
@@ -39,7 +41,7 @@ export async function openLoopback(timeoutMs = FLOW_TIMEOUT_MS, options: Loopbac
   const hostLabel = options.host ?? '127.0.0.1'
   return {
     url: `http://${hostLabel}:${port}/callback`,
-    code: (expected) => waitForCode(servers, expected, timeoutMs),
+    code: (expected) => waitForCode(servers, expected, timeoutMs, options.onReturn),
     close: () => {
       for (const s of servers) s.close()
     },
@@ -57,6 +59,7 @@ function waitForCode(
   servers: readonly http.Server[],
   expected: string | undefined,
   timeoutMs: number,
+  onReturn?: () => void,
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -74,6 +77,11 @@ function waitForCode(
       if (!code) return fail(response, 'The reply carried no code.')
       answer(response, 200, 'Signed in. You can close this window and return to Jaspers Terminal.')
       done()
+      try {
+        onReturn?.()
+      } catch {
+        // Focusing the window is best-effort and must never fail sign-in.
+      }
       resolve(code)
     }
     const fail = (response: http.ServerResponse, message: string): void => {

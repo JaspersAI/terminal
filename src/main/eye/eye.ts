@@ -9,6 +9,7 @@ import {
   captureDelay,
   CAPTURE_GAP_MS,
   captureTrigger,
+  eyeDisabledByEnv,
   feedbackFileName,
   feedbackRecord,
   frameChanged,
@@ -91,6 +92,10 @@ let inFlight = 0
 export function startEye(options: { secrets: () => string[]; onWake?: () => void }): void {
   secretsOf = options.secrets
   onWakeLag = options.onWake
+  if (eyeDisabledByEnv(process.env)) {
+    console.log('[eye] disabled by environment (JASPERS_EYE_DISABLED / JASPERS_EYE_URL=off)')
+    return
+  }
   session = stamp(Date.now())
   live = session
   subscribe((next, prev) => {

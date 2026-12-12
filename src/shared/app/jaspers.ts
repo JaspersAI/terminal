@@ -8,6 +8,8 @@
 export const JASPERS_ACCOUNT = 'https://account.jsprai.com'
 /** The Terms of Use, which using the app and every Jaspers service is subject to: linked wherever the app says so. */
 export const TERMS_URL = 'https://jsprai.com/terms'
+/** The Privacy Policy, linked beside the Terms of Use in first-run onboarding and account notices. */
+export const PRIVACY_URL = 'https://jsprai.com/privacy'
 
 const TERMS_VERSION_FOOTER = /\nv\.(\d+)\s*·\s*[^\n]+$/
 
@@ -119,13 +121,14 @@ export function loadTermsState(
   }
 }
 
-/** The terms state after fetching the website's Terms of Use. Returns the same object when unchanged or when the fetched body is not valid Terms of Use. */
+/** The terms state after fetching the website's Terms of Use. Returns the same object when unchanged, older than the current version, or not valid Terms of Use. */
 export function termsAfterFetch<T extends { termsAccepted: boolean; acceptedTerms: string | null; termsText: string }>(
   state: T,
   fetchedRaw: string,
 ): T {
   const parsed = parseTermsText(fetchedRaw)
   if (!parsed) return state
+  if (termsVersionNumber(parsed) < termsVersionNumber(state.termsText)) return state
   const termsAccepted = readTermsAccepted(state.termsAccepted, state.acceptedTerms, parsed)
   if (parsed === state.termsText && termsAccepted === state.termsAccepted) return state
   return { ...state, termsText: parsed, termsAccepted }

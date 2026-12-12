@@ -80,9 +80,9 @@ win:
     - vulkan-1.dll
     - .node
 # One-click and per-user, the defaults: an update installs without asking for an administrator.
+# Terms of Use are accepted inline on first launch rather than in an NSIS license wizard step.
 nsis:
   artifactName: Jaspers-Terminal-Setup-${version}.${ext}
   # Match Windows Installed Apps DisplayName to productName without appending the version suffix;
   # NSIS registers DisplayVersion separately.
   uninstallDisplayName: '${productName}'
-  license: build/license.txt

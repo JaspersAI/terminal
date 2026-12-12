@@ -8,14 +8,17 @@ import {
   CAPTURE_SETTLE_MS,
   captureDelay,
   captureTrigger,
+  defaultEyeForSetup,
   DISK_MAX_BYTES,
   EYE_CONSENT,
   EYE_ENDPOINT,
   EYE_OFF,
   EYE_TOKEN,
   EYE_URL,
+  eyeDisabledByEnv,
   eyeEndpoint,
   eventsPart,
+  isEeaUkChRegion,
   PART_MAX_CHARS,
   pickCaptureWhy,
   FEEDBACK_TEXT_MAX,
@@ -257,6 +260,135 @@ test('no frame is taken while a view rendering a noStore source is visible, and 
       },
     }) ?? '',
     /non-stored view/,
+  )
+})
+
+test('no frame is taken while an embedded core/browser view is visible, and frames resume once hidden or minimized', () => {
+  const visibleBrowser = {
+    currentWorkspaceId: 'ws-1',
+    windows: [],
+    workspaces: [{ id: 'ws-1' }, { id: 'ws-2' }],
+    grids: {
+      'ws-1': {
+        1: {
+          elements: [
+            { id: 'f1', panelId: 'p1', mode: 'tiled' },
+            { id: 'e2', panelId: 'p2', mode: 'tiled', parent: 'f1' },
+          ],
+          panels: [
+            { id: 'p1', content: { kind: 'frame' as const } },
+            { id: 'p2', content: { kind: 'view' as const, view: 'core/browser' } },
+          ],
+        },
+      },
+      'ws-2': { 1: { elements: [], panels: [] } },
+    },
+  }
+  assert.match(captureBlocked(visibleBrowser) ?? '', /embedded browser/)
+  assert.equal(captureBlocked({ ...visibleBrowser, currentWorkspaceId: 'ws-2' }), null)
+  assert.equal(
+    captureBlocked({
+      ...visibleBrowser,
+      grids: {
+        ...visibleBrowser.grids,
+        'ws-1': {
+          1: {
+            elements: [
+              { id: 'f1', panelId: 'p1', mode: 'tiled' },
+              { id: 'e2', panelId: 'p2', mode: 'minimized', parent: 'f1' },
+            ],
+            panels: visibleBrowser.grids['ws-1'][1].panels,
+          },
+        },
+      },
+    }),
+    null,
+  )
+})
+
+test('JASPERS_EYE_DISABLED kill switch disables Eye and uploads', () => {
+  assert.equal(eyeDisabledByEnv({}), false)
+  assert.equal(eyeDisabledByEnv({ JASPERS_EYE_DISABLED: '0' }), false)
+  assert.equal(eyeDisabledByEnv({ JASPERS_EYE_DISABLED: '1' }), true)
+  assert.equal(eyeDisabledByEnv({ JASPERS_EYE_DISABLED: 'true' }), true)
+  assert.equal(eyeDisabledByEnv({ JASPERS_EYE_URL: 'off' }), true)
+  assert.equal(eyeEndpoint(undefined, '1'), null)
+  assert.equal(eyeEndpoint('https://eye.example.com', 'true'), null)
+})
+
+test('isEeaUkChRegion detects EEA, UK, and Switzerland timezones and locales without flagging US or APAC', () => {
+  assert.equal(isEeaUkChRegion({ timeZone: 'Europe/London', locale: 'en-US' }), true)
+  assert.equal(isEeaUkChRegion({ timeZone: 'Europe/Berlin', locale: 'en-US' }), true)
+  assert.equal(isEeaUkChRegion({ timeZone: 'Europe/Zurich', locale: 'en-US' }), true)
+  assert.equal(isEeaUkChRegion({ timeZone: 'Atlantic/Reykjavik', locale: 'en-US' }), true)
+  assert.equal(isEeaUkChRegion({ timeZone: 'UTC', locale: 'en-GB' }), true)
+  assert.equal(isEeaUkChRegion({ timeZone: 'UTC', locale: 'de_CH' }), true)
+  assert.equal(isEeaUkChRegion({ timeZone: 'America/New_York', locale: 'en-US' }), false)
+  assert.equal(isEeaUkChRegion({ timeZone: 'America/Los_Angeles', locale: 'en-US' }), false)
+  assert.equal(isEeaUkChRegion({ timeZone: 'Asia/Tokyo', locale: 'ja-JP' }), false)
+  assert.equal(isEeaUkChRegion({ timeZone: 'Europe/Istanbul', locale: 'tr-TR' }), false)
+})
+
+test('defaultEyeForSetup applies regional, BYOK, existing-preference, and kill-switch defaults', () => {
+  // New Jaspers One outside EEA/UK/CH -> default ON
+  assert.deepEqual(
+    defaultEyeForSetup({
+      providerId: 'jaspers',
+      existingConsent: 0,
+      existingRecording: false,
+      disabledByEnv: false,
+      timeZone: 'America/New_York',
+      locale: 'en-US',
+    }),
+    { recording: true, consent: EYE_CONSENT },
+  )
+  // New BYOK / local LLM -> default OFF
+  assert.deepEqual(
+    defaultEyeForSetup({
+      providerId: 'anthropic',
+      existingConsent: 0,
+      existingRecording: false,
+      disabledByEnv: false,
+      timeZone: 'America/New_York',
+      locale: 'en-US',
+    }),
+    { recording: false, consent: EYE_CONSENT },
+  )
+  // New Jaspers One in EEA/UK/CH -> default OFF
+  assert.deepEqual(
+    defaultEyeForSetup({
+      providerId: 'jaspers',
+      existingConsent: 0,
+      existingRecording: false,
+      disabledByEnv: false,
+      timeZone: 'Europe/London',
+      locale: 'en-GB',
+    }),
+    { recording: false, consent: EYE_CONSENT },
+  )
+  // Existing install with Eye OFF -> preserved as OFF even on Jaspers One US
+  assert.deepEqual(
+    defaultEyeForSetup({
+      providerId: 'jaspers',
+      existingConsent: EYE_CONSENT,
+      existingRecording: false,
+      disabledByEnv: false,
+      timeZone: 'America/New_York',
+      locale: 'en-US',
+    }),
+    { recording: false, consent: EYE_CONSENT },
+  )
+  // Kill switch -> always OFF
+  assert.deepEqual(
+    defaultEyeForSetup({
+      providerId: 'jaspers',
+      existingConsent: 0,
+      existingRecording: false,
+      disabledByEnv: true,
+      timeZone: 'America/New_York',
+      locale: 'en-US',
+    }),
+    { recording: false, consent: EYE_CONSENT },
   )
 })
 

@@ -1,6 +1,6 @@
 ﻿Terms of Use
 
-Effective October 7, 2026. These Terms of Use (the "Terms") are an agreement between you and Jaspers, Inc., a Delaware corporation ("Jaspers," "we," "us"). They govern your use of:
+Effective December 12, 2026. These Terms of Use (the "Terms") are an agreement between you and Jaspers, Inc., a Delaware corporation ("Jaspers," "we," "us"). They govern your use of:
 
 - the websites at jsprai.com and hub.jsprai.com (the "Sites");
 - the Jaspers Terminal desktop application in binary form, including installers, updates, and bundled components (the "App");
@@ -58,9 +58,13 @@ Jaspers One, Discover, and Research are optional, hosted, metered services that 
 
 You may not use the Services to violate law or third parties' rights; to attempt unauthorized access to systems of Jaspers or others; to interfere with the Services' operation; to publish malicious plugins or skills; to misrepresent output of the Services as having been reviewed or endorsed by Jaspers; or to use the Jaspers name or marks except as the BSL and our trademark guidelines permit.
 
-10. Privacy
+10. Privacy and Diagnostic Telemetry (Jaspers Eye)
 
-The App stores your keys, data, and conversation history locally on your machine; prompts and requests are sent to the model providers and data sources you configure. Our handling of personal information for the Sites and Hosted Services is described in the Privacy Policy, which is part of these Terms.
+The App stores your API keys, fetched data, and conversation history locally on your machine; prompts and source requests go to the model providers and data sources you configure.
+
+To diagnose defects and improve the App, the App includes Jaspers Eye, a diagnostic telemetry and live feedback feature that sends periodic screenshots of Jaspers Terminal windows (never other applications or your desktop), workspace state changes, performance metrics, and assistant run traces to eye.jsprai.com under a random install identifier (install_id). For new Jaspers One sign-ins outside the EEA, UK, and Switzerland, Jaspers Eye is enabled by default upon accepting these Terms; for bring-your-own-key or local-model setups and for installs in the EEA, UK, and Switzerland, Jaspers Eye is off by default; and existing installs with Jaspers Eye turned off remain off across updates. Whenever Jaspers Eye is active, a visible indicator dot appears in the workspace bar. You may turn Jaspers Eye off at any time from that indicator dot, in Settings > Jaspers Eye, or by setting JASPERS_EYE_DISABLED=1. Jaspers Eye skips frames whenever embedded browser (core/browser) webviews, non-stored (noStore) plugin views, secret/key prompts, or confirmation dialogs are visible, masks stored keys, tokens, passwords, and sign-in emails, automatically deletes server-side records after 30 days, and is never used to train AI models.
+
+Our handling of personal information across the Sites, App, Jaspers Eye, and Hosted Services — including subprocessors, retention, and deletion by install_id — is described in the Privacy Policy, which is part of these Terms.
 
 11. Disclaimer of Warranties
 
@@ -104,4 +108,4 @@ Miscellaneous. These Terms, the Privacy Policy, and the applicable source licens
 
 Contact. Jaspers, Inc., 2261 Market St., Ste 46118, San Francisco, CA 94114 · legal@jsprai.com
 
-v.4 · October 22, 2026
+v.5 · December 12, 2026
