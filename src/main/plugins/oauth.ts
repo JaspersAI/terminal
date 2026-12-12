@@ -9,6 +9,7 @@ import type {
 import { shell } from 'electron'
 import { randomUUID } from 'node:crypto'
 import { openLoopback, type Loopback } from '../app/loopback'
+import { bringToFront } from '../grid/windows'
 import { getConnection, setInfo } from './connections'
 import { connect } from './mcp'
 import { seal, unseal } from '../secrets'
@@ -128,7 +129,7 @@ export async function authorize(id: string): Promise<void> {
   const client = new Client(CLIENT)
   let loopback: Loopback | undefined
   try {
-    loopback = await openLoopback()
+    loopback = await openLoopback(undefined, { onReturn: bringToFront })
     redirects.set(id, loopback.url)
     // The redirect URI is part of the registration and changes every run, so register again.
     patch(id, { client: null })

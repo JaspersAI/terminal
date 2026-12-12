@@ -877,3 +877,170 @@ test('an expiring token during sleep or wake grace, or a transient network drop 
     await account.close()
   }
 })
+
+test('in-app sendCode and verifyCode complete PKCE OAuth without opening a browser and fall back to signup OTP type', async () => {
+  const seenOtp: Array<Record<string, unknown>> = []
+  const seenVerify: Array<Record<string, unknown>> = []
+  const seenDecisions: Array<{ auth: string | null; body: Record<string, unknown> }> = []
+  let issuedCode = ''
+  let expectedState = ''
+  let browserOpened = false
+
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+    const chunks: Buffer[] = []
+    for await (const chunk of req) chunks.push(chunk as Buffer)
+    const rawBody = Buffer.concat(chunks).toString('utf8')
+    const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+
+    if (req.method === 'GET' && url.pathname === '/auth/config.json') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          supabase_url: origin,
+          supabase_anon_key: 'sb-anon-key',
+          sign_up_open: true,
+          terms_version: 'v5-2026-12-12',
+        }),
+      )
+      return
+    }
+    if (req.method === 'POST' && url.pathname === '/auth/v1/otp') {
+      seenOtp.push(JSON.parse(rawBody) as Record<string, unknown>)
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end('{}')
+      return
+    }
+    if (req.method === 'POST' && url.pathname === '/auth/v1/verify') {
+      const body = JSON.parse(rawBody) as Record<string, unknown>
+      seenVerify.push(body)
+      if (body.type === 'email') {
+        res.writeHead(403, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error_code: 'otp_expired', msg: 'Token has expired or is invalid' }))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ access_token: 'sb-verified-jwt' }))
+      return
+    }
+    if (req.method === 'GET' && url.pathname === '/.well-known/oauth-authorization-server') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          issuer: origin,
+          authorization_endpoint: `${origin}/oauth/authorize`,
+          token_endpoint: `${origin}/oauth/token`,
+          registration_endpoint: `${origin}/oauth/register`,
+          response_types_supported: ['code'],
+          grant_types_supported: ['authorization_code', 'refresh_token'],
+          code_challenge_methods_supported: ['S256'],
+          token_endpoint_auth_methods_supported: ['none'],
+        }),
+      )
+      return
+    }
+    if (req.method === 'POST' && url.pathname === '/oauth/register') {
+      const meta = JSON.parse(rawBody) as Record<string, unknown>
+      res.writeHead(201, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ client_id: 'client-direct', ...meta }))
+      return
+    }
+    if (req.method === 'GET' && url.pathname === '/oauth/authorize') {
+      expectedState = url.searchParams.get('state') ?? ''
+      res.writeHead(302, { location: `${origin}/auth/consent?request_id=req-direct-1` })
+      res.end()
+      return
+    }
+    if (req.method === 'POST' && url.pathname === '/oauth/decision') {
+      seenDecisions.push({
+        auth: req.headers.authorization ?? null,
+        body: JSON.parse(rawBody) as Record<string, unknown>,
+      })
+      issuedCode = 'code-direct-1'
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          redirect_url: `http://127.0.0.1/callback?code=${issuedCode}&state=${encodeURIComponent(expectedState)}`,
+        }),
+      )
+      return
+    }
+    if (req.method === 'POST' && url.pathname === '/oauth/token') {
+      const form = new URLSearchParams(rawBody)
+      assert.equal(form.get('code'), issuedCode)
+      const payload = Buffer.from(JSON.stringify({ email: 'user@example.com' })).toString('base64url')
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          access_token: `h.${payload}.s`,
+          token_type: 'Bearer',
+          expires_in: 3600,
+          refresh_token: 'refresh-direct-1',
+        }),
+      )
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+
+  try {
+    let state: StoredJaspers = SIGNED_OUT
+    const session = createSession({
+      account: origin,
+      read: () => state,
+      write: (next) => {
+        state = next
+      },
+      seal: (s) => `sealed:${s}`,
+      unseal: (s) => (s.startsWith('sealed:') ? s.slice(7) : null),
+      openBrowser: () => {
+        browserOpened = true
+      },
+      fetch,
+      now: () => 1_700_000_000_000,
+      loopback: () => openLoopback(2_000),
+    })
+
+    await assert.rejects(session.sendCode('not-an-email'), /valid email/)
+    await session.sendCode('user@example.com')
+    assert.deepEqual(seenOtp, [
+      { email: 'user@example.com', create_user: true, data: { terms_version: 'v5-2026-12-12' } },
+    ])
+
+    await assert.rejects(session.verifyCode('user@example.com', '12ab'), /6-digit code/)
+    await session.verifyCode('user@example.com', '123 456')
+    assert.equal(browserOpened, false)
+    assert.deepEqual(
+      seenVerify.map((v) => [v.email, v.token, v.type]),
+      [
+        ['user@example.com', '123456', 'email'],
+        ['user@example.com', '123456', 'signup'],
+      ],
+    )
+    assert.deepEqual(seenDecisions, [
+      { auth: 'Bearer sb-verified-jwt', body: { request_id: 'req-direct-1', approve: true } },
+    ])
+    assert.equal(session.signedIn(), true)
+    assert.equal(state.email, 'user@example.com')
+  } finally {
+    server.closeAllConnections()
+    await new Promise((resolve) => server.close(resolve))
+  }
+})
+
+test('browser loopback invokes onReturn callback when the sign-in redirect arrives', async () => {
+  let returned = 0
+  const loopback = await openLoopback(2_000, { onReturn: () => returned++ })
+  try {
+    const waiting = loopback.code('state-1')
+    const res = await fetch(`${loopback.url}?code=abc&state=state-1`)
+    assert.equal(res.status, 200)
+    assert.equal(await waiting, 'abc')
+    assert.equal(returned, 1)
+  } finally {
+    loopback.close()
+  }
+})

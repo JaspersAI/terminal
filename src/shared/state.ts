@@ -373,6 +373,10 @@ export type Action =
   | { type: 'provider.set'; kind: ProviderKind; input: ProviderInput }
   /** The browser flow with Account, waited for. Done, Jaspers is the provider for every kind the user had none for. */
   | { type: 'jaspers.signIn' }
+  /** Sends a 6-digit Jaspers One sign-in code to `email` without opening a browser. */
+  | { type: 'jaspers.sendCode'; email: string }
+  /** Verifies an emailed 6-digit code directly inside Terminal and finishes Jaspers One sign-in. */
+  | { type: 'jaspers.verifyCode'; email: string; code: string }
   /** Revokes the sign-in at Account and forgets it. The providers set to Jaspers stay, and wait for the next sign-in. */
   | { type: 'jaspers.signOut' }
   /** Verifies a stored sign-in with Account so a web sign-out or disconnect is reflected in the app. */

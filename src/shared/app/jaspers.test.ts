@@ -364,6 +364,10 @@ test('chooseTermsText and termsAfterFetch keep the newest terms and require re-a
   })
   assert.equal(needsTermsAcceptance({ termsAccepted: afterUpdate.termsAccepted, onboardingComplete: true }, 1), true)
 
+  // Website serving an older version (e.g. v3 while the app bundles v4) never downgrades newer local terms.
+  const acceptedV4 = { termsAccepted: true, acceptedTerms: v4, termsText: v4 }
+  assert.equal(termsAfterFetch(acceptedV4, v3), acceptedV4)
+
   // Restoring from state.json: fresh install is unaccepted, accepted v3 stays accepted, and accepted v2 prompts on v3.
   assert.deepEqual(loadTermsState({ termsAccepted: false }, v3), {
     termsAccepted: false,
