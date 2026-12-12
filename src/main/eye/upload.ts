@@ -33,7 +33,7 @@ import { EVENTS_FILE } from './events'
  * else the public one. Read once, as main loads: a wrong value stops the app here rather than
  * sending somewhere else.
  */
-const ENDPOINT = eyeEndpoint(process.env['JASPERS_EYE_URL'])
+const ENDPOINT = eyeEndpoint(process.env['JASPERS_EYE_URL'], process.env['JASPERS_EYE_DISABLED'])
 /** How many frames go in one request, so a long session is sent in parts rather than one huge body. */
 const FRAMES_PER_REQUEST = 40
 /** How many runs, the same way. */
@@ -65,7 +65,7 @@ const sentBytesOf = new Map<string, number>()
 /** Starts the uploader: a pass soon after launch, one whenever something new is written, and one every few minutes regardless. */
 export function startUploads(): void {
   if (ENDPOINT === null) {
-    console.log('[eye] uploads off (JASPERS_EYE_URL=off)')
+    console.log('[eye] uploads off (disabled by environment)')
     return
   }
   schedule(NEXT_MS)

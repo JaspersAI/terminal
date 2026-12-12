@@ -67,7 +67,7 @@ import {
 } from '../shared/loops/closed'
 import { readBudget } from '../shared/agent/budget'
 import { isTheme } from '../shared/app/theme'
-import { EYE_CONSENT, readEye, readFeedbackText } from '../shared/app/eye'
+import { defaultEyeForSetup, EYE_CONSENT, eyeDisabledByEnv, readEye, readFeedbackText } from '../shared/app/eye'
 import { sendFeedback } from './eye/eye'
 import { createQuestions, type Asking } from './agent/utils/questions'
 import { knownSecrets } from './agent/utils/settings'
@@ -122,7 +122,7 @@ import { dismissNotice } from './app/notices'
 import { authorize } from './plugins/oauth'
 import { isSharedRoomTab, personName } from '../shared/collab/collab'
 import { TEAM_CHAT_PLUGIN_ID, TEAM_CHAT_VIEW } from '../shared/collab/team-chat'
-import { checkSignIn, signIn, signOut, signedIn } from './jaspers/jaspers'
+import { checkSignIn, sendCode, signIn, signOut, signedIn, verifyCode } from './jaspers/jaspers'
 import {
   acceptTeammateInvite,
   declineTeammateInvite,
@@ -162,6 +162,8 @@ const HANDLERS: Record<Action['type'], Handler> = {
   'provider.set': (raw) => setProvider(asKind(raw.kind), asInput(raw.input)),
   // The browser flow, waited for: the screen that asked moves on once the sign-in is in.
   'jaspers.signIn': () => signInWithJaspers(),
+  'jaspers.sendCode': (raw) => sendJaspersCode(asString(raw.email)),
+  'jaspers.verifyCode': (raw) => verifyJaspersCode(asString(raw.email), asString(raw.code)),
   'jaspers.signOut': () => signOut(),
   'jaspers.check': () => checkSignIn(true),
   'terms.accept': () => acceptTerms(),
@@ -746,11 +748,13 @@ function setProMode(raw: unknown): void {
  */
 function setEye(raw: unknown): void {
   if (!isRecord(raw)) throw new Error('eye is an object of the settings to change.')
+  const disabled = eyeDisabledByEnv(process.env)
+  if (disabled && raw['recording'] === true) {
+    throw new Error('Jaspers Eye is disabled by JASPERS_EYE_DISABLED.')
+  }
   update((state) => {
-    // Only the switch and the answer can come from a window: the install id is main's alone. An
-    // answer, either way, is to the wording asked now; recording waits for one, whatever is asked.
-    const consent = raw['asked'] === true ? EYE_CONSENT : state.eye.consent
-    const recording = 'recording' in raw ? raw['recording'] === true : state.eye.recording
+    const consent = raw['asked'] === true || 'recording' in raw ? EYE_CONSENT : state.eye.consent
+    const recording = disabled ? false : 'recording' in raw ? raw['recording'] === true : state.eye.recording
     const stored = readEye({ recording, consent, install: state.eye.install })
     return { ...state, eye: { ...state.eye, recording: stored.recording, consent } }
   })
@@ -809,15 +813,32 @@ export function setProvider(kind: ProviderKind, raw: ProviderInput): void {
  * providers are already chosen, whose choices stay. During setup it also installs the Research
  * Agents plugin, in the background, as setup's sign-in box says it will.
  */
-export async function signInWithJaspers(): Promise<void> {
-  await signIn()
+function finishJaspersSignIn(): void {
+  acceptTerms()
   update((state) => {
     const { llm, voice, search } = withJaspersWhereNone(state)
     if (llm === state.llm && voice === state.voice && search === state.search) return state
     return { ...state, llm, voice, search }
   })
-  // Signing in later, from Settings, installs nothing.
-  if (!getState().onboardingComplete) void installDefaultsForSignUp()
+  // Signing in during first-run setup installs Research Agents in the background and enters the workspace directly.
+  if (!getState().onboardingComplete) {
+    void installDefaultsForSignUp()
+    completeOnboarding()
+  }
+}
+
+export async function signInWithJaspers(): Promise<void> {
+  await signIn()
+  finishJaspersSignIn()
+}
+
+export async function sendJaspersCode(email: string): Promise<void> {
+  await sendCode(email)
+}
+
+export async function verifyJaspersCode(email: string, code: string): Promise<void> {
+  await verifyCode(email, code)
+  finishJaspersSignIn()
 }
 
 export function acceptTerms(): void {
@@ -829,8 +850,22 @@ export function acceptTerms(): void {
 }
 
 export function completeOnboarding(): void {
-  if (!getState().llm) throw new Error('Pick a language model provider first.')
-  update((state) => ({ ...state, onboardingComplete: true }))
+  const current = getState()
+  if (!current.llm) throw new Error('Pick a language model provider first.')
+  const resolved = Intl.DateTimeFormat().resolvedOptions()
+  const nextEye = defaultEyeForSetup({
+    providerId: current.llm.providerId,
+    existingConsent: current.eye.consent,
+    existingRecording: current.eye.recording,
+    disabledByEnv: eyeDisabledByEnv(process.env),
+    timeZone: resolved.timeZone,
+    locale: resolved.locale,
+  })
+  update((state) => ({
+    ...state,
+    onboardingComplete: true,
+    eye: { ...state.eye, recording: nextEye.recording, consent: nextEye.consent },
+  }))
 }
 
 // Tabs (Workspaces).
