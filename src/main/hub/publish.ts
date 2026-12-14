@@ -123,9 +123,9 @@ export async function packFolder(dir: string, top: string, devOnly: string[] = [
     },
     await fsp.readdir(dir),
   )
-  const chunks: Buffer[] = []
+  const chunks: Uint8Array[] = []
   let bytes = 0
-  for await (const chunk of packing as AsyncIterable<Buffer>) {
+  for await (const chunk of packing) {
     bytes += chunk.length
     if (bytes > UPLOAD_BYTES)
       throw new Error(
