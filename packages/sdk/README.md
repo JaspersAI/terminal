@@ -82,7 +82,7 @@ Plugins import the package root (`@jaspers-ai/sdk`). The subpath entries — `@j
 - [Plugin templates](../../docs/templates/README.md) — Four starter plugins (`feed`, `feed-table`, `document`, `connection`) verified by the test suite.
 - [Skills](../../docs/skills.md) — Agent Skills (`SKILL.md`), NYSE market-calendar scheduled tasks, and SQLite delta watches.
 - [Publishing a plugin](../../docs/publishing-a-plugin.md) — Sharing plugins and skills on [Jaspers Hub](https://hub.jsprai.com).
-- Official plugins on GitHub: [`JaspersAI/plugin-screener-mcp`](https://github.com/JaspersAI/plugin-screener-mcp), `plugin-research`, `plugin-tradingview`, `plugin-fmp`, `plugin-earningscall`, `plugin-markdown`, `plugin-yfinance`.
+- Official plugins on GitHub: [`JaspersAI/plugin-screener-mcp`](https://github.com/JaspersAI/plugin-screener-mcp), `plugin-research-agents`, `plugin-tradingview`, `plugin-fmp`, `plugin-earningscall`, `plugin-markdown`, `plugin-yfinance`.
 
 ## License
 

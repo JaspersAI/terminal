@@ -1,7 +1,7 @@
 import type { HubItemInfo } from '../../shared/hub/hub.ts'
 import type { Staged } from './install-stage.ts'
 
-// What a Jaspers sign-up comes with, the Research Agents plugin: setup's Sign in with Jaspers says
+// What a Jaspers sign-up comes with, the Jaspers Research plugin: setup's Sign in with Jaspers says
 // it comes with it, so once the sign-in lands, it is installed from Hub with no second prompt. It
 // is the install nobody is asked about, so it is held to more than one that is asked: only Jaspers'
 // own, a version Hub reviewed, an archive with the hash Hub sent, and only where no plugin of its
@@ -18,7 +18,7 @@ interface Default {
 }
 
 /** What a Jaspers sign-up comes with, in the order it installs. */
-const DEFAULTS: Default[] = [{ handle: 'jaspers', name: 'agents', called: 'The Research Agents' }]
+const DEFAULTS: Default[] = [{ handle: 'jaspers', name: 'agents', called: 'Jaspers Research' }]
 const NOT_REVIEWED = 'its version on Hub is not reviewed.'
 
 export interface DefaultInstallDeps {

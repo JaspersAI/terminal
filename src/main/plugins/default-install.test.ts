@@ -4,7 +4,7 @@ import type { HubItemInfo } from '../../shared/hub/hub.ts'
 import { installDefaults, type DefaultInstallDeps } from './default-install.ts'
 import type { Staged } from './install-stage.ts'
 
-// What a Jaspers sign-up comes with, the Research Agents, with everything the install reaches
+// What a Jaspers sign-up comes with, Jaspers Research, with everything the install reaches
 // stood in for: what is installed, what Hub says of an item, the stage and the commit, the notices,
 // and the tree's mark of what is being installed.
 
@@ -59,7 +59,7 @@ function fake(over: Partial<DefaultInstallDeps> = {}): { deps: DefaultInstallDep
   return { deps, done }
 }
 
-test("the Research Agents plugin, Jaspers' own and reviewed, is staged and committed, marked as installing while it is, and screener-mcp is not installed", async () => {
+test("the Jaspers Research plugin, Jaspers' own and reviewed, is staged and committed, marked as installing while it is, and screener-mcp is not installed", async () => {
   const { deps, done } = fake()
   await installDefaults(deps)
   assert.deepEqual(done, [
@@ -84,7 +84,7 @@ test("one on Hub that is not Jaspers' own is not installed, and the notice says 
   await installDefaults(deps)
   assert.deepEqual(done, [
     'installing agents',
-    "notice The Research Agents could not be installed: it is not Jaspers' own on Hub. Install it from the list.",
+    "notice Jaspers Research could not be installed: it is not Jaspers' own on Hub. Install it from the list.",
     'installing null',
   ])
 })
@@ -96,7 +96,7 @@ test('one whose version on Hub is not reviewed is not installed, and the notice 
   await installDefaults(deps)
   assert.deepEqual(done, [
     'installing agents',
-    'notice The Research Agents could not be installed: its version on Hub is not reviewed. Install it from the list.',
+    'notice Jaspers Research could not be installed: its version on Hub is not reviewed. Install it from the list.',
     'installing null',
   ])
 })
@@ -111,7 +111,7 @@ test('an archive Hub served as not reviewed after all is dropped, not committed'
     'installing agents',
     'item jaspers/agents',
     'discard agents',
-    'notice The Research Agents could not be installed: its version on Hub is not reviewed. Install it from the list.',
+    'notice Jaspers Research could not be installed: its version on Hub is not reviewed. Install it from the list.',
     'installing null',
   ])
 })
@@ -128,7 +128,7 @@ test('a stage that fails, such as an archive whose hash is not the one Hub sent,
   assert.deepEqual(done, [
     'installing agents',
     'item jaspers/agents',
-    `notice The Research Agents could not be installed: ${words} Install it from the list.`,
+    `notice Jaspers Research could not be installed: ${words} Install it from the list.`,
     'installing null',
   ])
 })
@@ -142,14 +142,14 @@ test('a Hub that cannot be reached, or does not have one, is said the same way',
   await installDefaults(unreachable.deps)
   assert.ok(
     unreachable.done.includes(
-      'notice The Research Agents could not be installed: Hub could not be reached: no answer in 15 seconds. Install it from the list.',
+      'notice Jaspers Research could not be installed: Hub could not be reached: no answer in 15 seconds. Install it from the list.',
     ),
   )
   const missing = fake({ item: async () => null })
   await installDefaults(missing.deps)
   assert.ok(
     missing.done.includes(
-      'notice The Research Agents could not be installed: it is not on Jaspers Hub. Install it from the list.',
+      'notice Jaspers Research could not be installed: it is not on Jaspers Hub. Install it from the list.',
     ),
   )
 })

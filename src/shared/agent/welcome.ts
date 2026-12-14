@@ -112,7 +112,7 @@ export const ONBOARDING_QUESTIONS: readonly OnboardingQuestion[] = [
     choices: [
       {
         id: 'filings-screen',
-        label: 'Research Agents & Cited Filings',
+        label: 'Jaspers Research & Cited Filings',
         detail: 'Deep SEC filing research and verified SEC quotes',
       },
       {
@@ -409,8 +409,9 @@ const PLUGIN_CATALOG: readonly CatalogPlugin[] = [
   {
     handle: 'jaspers',
     name: 'agents',
-    title: 'Research Agents',
-    description: 'Parallel SEC filing research analysts that investigate companies and answer with verified citations.',
+    title: 'Jaspers Research',
+    description:
+      'Interactive SEC filing and earnings call research workspace with multi-step plans and verified citations.',
     auth: 'Jaspers One',
     base: 3,
     defaultWhy: 'Runs parallel SEC filing analysts inside a dedicated room with verified source citations.',
