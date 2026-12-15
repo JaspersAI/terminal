@@ -1,10 +1,22 @@
 // Microphone capture for hold-to-talk. `start` opens the mic and begins recording; `stop` ends it,
 // releases the mic, and resolves with the audio. One recording at a time.
 
+import { classifyVoiceError, noMicrophoneMessage, type VoiceIssueKind } from '../../../shared/llm/voice'
+
 export interface Recording {
   audio: ArrayBuffer
   mimeType: string
   durationMs: number
+}
+
+/** Structured microphone capture failure carrying a classified `voiceKind` and plain-English guidance. */
+export class VoiceCaptureError extends Error {
+  readonly voiceKind: VoiceIssueKind
+  constructor(kind: VoiceIssueKind, message: string) {
+    super(message)
+    this.name = 'VoiceCaptureError'
+    this.voiceKind = kind
+  }
 }
 
 const PREFERRED = 'audio/webm;codecs=opus'
@@ -46,9 +58,22 @@ export class Recorder {
     if (ctx) void ctx.close().catch(() => undefined)
   }
 
-  async start(): Promise<void> {
+  async start(platform?: string): Promise<void> {
     if (this.recorder) return
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      throw new VoiceCaptureError('no-microphone', noMicrophoneMessage(platform))
+    }
+    let stream: MediaStream
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+    } catch (err) {
+      const issue = classifyVoiceError(err, platform)
+      throw new VoiceCaptureError(issue.kind, issue.detail)
+    }
+    if (typeof MediaRecorder === 'undefined') {
+      for (const track of stream.getTracks()) track.stop()
+      throw new VoiceCaptureError('other', 'Audio recording is not supported in this window.')
+    }
     const recorder = new MediaRecorder(
       stream,
       MediaRecorder.isTypeSupported(PREFERRED) ? { mimeType: PREFERRED } : undefined,

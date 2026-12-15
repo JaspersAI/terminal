@@ -2,6 +2,13 @@ import { useCallback, useEffect, useMemo, useSyncExternalStore } from 'react'
 import { CENTRAL_CHAT } from '../../../shared/agent/history'
 import type { RoutingEffort } from '../../../shared/agent/model'
 import { rejoin, type Exchange } from '../../../shared/agent/transcript'
+import {
+  classifyVoiceError,
+  microphonePermissionMessage,
+  voiceUnavailableIssue,
+  type VoiceIssue,
+  type VoiceSource,
+} from '../../../shared/llm/voice'
 import { noteConnectivityFailure, noteConnectivityRecovered } from '../../lib/connectivity'
 import { errorMessage } from '../../lib/errors'
 import {
@@ -20,7 +27,7 @@ import {
   type LiveExchange,
 } from './live'
 import type { Phase } from './phase'
-import { Recorder } from './recorder'
+import { Recorder, VoiceCaptureError } from './recorder'
 
 /**
  * How much of the chat is read at a time: its newest exchanges when it comes up, and as many again
@@ -44,7 +51,7 @@ interface CentralStore {
   draft: string
   responsePreview: string | null
   voice: Voice
-  error: string | null
+  voiceIssue: VoiceIssue | null
   live: LiveExchange[]
   earlier: Exchange[]
   sequence: number
@@ -56,12 +63,18 @@ let store: CentralStore = {
   draft: '',
   responsePreview: null,
   voice: 'idle',
-  error: null,
+  voiceIssue: null,
   live: [],
   earlier: [],
   sequence: 0,
   orbOpen: false,
   effortOverride: null,
+}
+
+export interface VoiceContext {
+  hasVoice?: boolean
+  hasQuestion?: boolean
+  hasSecretRequest?: boolean
 }
 
 const EFFORT_CYCLE: readonly (RoutingEffort | null)[] = [null, 'low', 'medium', 'high']
@@ -82,10 +95,14 @@ export function cycleCentralEffort(): void {
 
 const listeners = new Set<() => void>()
 const recorder = new Recorder()
-let pressed = false
-let voiceSource: 'orb' | 'command' = 'command'
+let voiceAttempt = 0
+let voiceSource: VoiceSource = 'command'
 let orbDraftText: string | null = null
 let listeningEvents = false
+
+function currentPlatform(): string | undefined {
+  return typeof window !== 'undefined' ? window.app?.platform : undefined
+}
 
 function emitStore(patch: Partial<CentralStore>): void {
   store = { ...store, ...patch }
@@ -101,12 +118,14 @@ function subscribeCentral(listener: () => void): () => void {
       const matched = store.live.find((one) => one.runId === event.runId)
       const isCentralRun = matched !== undefined && !matched.handed
       const nextLive = centralHeard(store.live, event)
+      const clearBusyVoice = store.voiceIssue?.kind === 'central-busy' && !workingOn(nextLive, CENTRAL_CHAT)
       if (isCentralRun && event.kind === 'done' && event.text.trim()) {
         const clearOrbDraft = orbDraftText !== null && store.draft === orbDraftText
         if (clearOrbDraft) orbDraftText = null
         emitStore({
           live: nextLive,
           ...(clearOrbDraft ? { draft: '' } : {}),
+          ...(clearBusyVoice ? { voiceIssue: null } : {}),
           responsePreview: firstLineOf(event.text),
         })
       } else if (isCentralRun && event.kind === 'failed' && event.message.trim()) {
@@ -115,6 +134,7 @@ function subscribeCentral(listener: () => void): () => void {
         emitStore({
           live: nextLive,
           ...(clearOrbDraft ? { draft: '' } : {}),
+          ...(clearBusyVoice ? { voiceIssue: null } : {}),
           responsePreview: firstLineOf(event.message),
         })
       } else if (matched !== undefined && event.kind === 'stopped') {
@@ -123,10 +143,14 @@ function subscribeCentral(listener: () => void): () => void {
         emitStore({
           live: nextLive,
           ...(clearOrbDraft ? { draft: '' } : {}),
+          ...(clearBusyVoice ? { voiceIssue: null } : {}),
         })
         void reread(false)
-      } else if (nextLive !== store.live) {
-        emitStore({ live: nextLive })
+      } else if (nextLive !== store.live || clearBusyVoice) {
+        emitStore({
+          live: nextLive,
+          ...(clearBusyVoice ? { voiceIssue: null } : {}),
+        })
       }
     })
     void window.app.agent
@@ -154,24 +178,33 @@ function changeLive(to: (list: LiveExchange[]) => LiveExchange[]): void {
 
 export function setCentralDraft(draft: string): void {
   orbDraftText = null
-  if (store.draft === draft && store.responsePreview === null) return
-  emitStore({ draft, responsePreview: null })
+  if (store.draft === draft && store.responsePreview === null && store.voiceIssue === null) return
+  emitStore({ draft, responsePreview: null, voiceIssue: null })
 }
 
 export function clearResponsePreview(): void {
-  if (store.responsePreview === null && orbDraftText === null) return
+  if (store.responsePreview === null && orbDraftText === null && store.voiceIssue === null) return
   const clearOrb = orbDraftText !== null && store.draft === orbDraftText
   orbDraftText = null
   emitStore({
     responsePreview: null,
+    voiceIssue: null,
     ...(clearOrb ? { draft: '' } : {}),
   })
+}
+
+export function clearVoiceIssue(): void {
+  if (store.voiceIssue === null) return
+  emitStore({ voiceIssue: null })
 }
 
 export function setOrbOpen(orbOpen: boolean): void {
   if (store.orbOpen === orbOpen) return
   if (!orbOpen && voiceSource === 'orb') cancelVoice()
-  emitStore({ orbOpen })
+  emitStore({
+    orbOpen,
+    ...(!orbOpen && store.voiceIssue?.source === 'orb' ? { voiceIssue: null } : {}),
+  })
 }
 
 export function toggleOrbOpen(): void {
@@ -218,7 +251,7 @@ export function syncCentralSaid(said: string): void {
  */
 export async function askCentral(text: string, options?: { fromOrb?: boolean }): Promise<void> {
   if (workingOn(store.live, CENTRAL_CHAT)) return
-  emitStore({ error: null, responsePreview: null })
+  emitStore({ voiceIssue: null, responsePreview: null })
   if (/^\/clear\s*$/i.test(text.trim())) {
     clearCentralStore()
     return
@@ -242,9 +275,11 @@ export async function askCentral(text: string, options?: { fromOrb?: boolean }):
     const clearOrbDraft = orbDraftText !== null && store.draft === orbDraftText
     if (clearOrbDraft) orbDraftText = null
     const nextLive = centralSettled(store.live, name, reply, null)
+    const clearBusyVoice = store.voiceIssue?.kind === 'central-busy' && !workingOn(nextLive, CENTRAL_CHAT)
     emitStore({
       live: nextLive,
       ...(clearOrbDraft ? { draft: '' } : {}),
+      ...(clearBusyVoice ? { voiceIssue: null } : {}),
       ...(reply.trim() ? { responsePreview: firstLineOf(reply) } : {}),
     })
     if (!reply && nextLive !== store.live) void reread(false)
@@ -253,9 +288,12 @@ export async function askCentral(text: string, options?: { fromOrb?: boolean }):
     noteConnectivityFailure(msg)
     const clearOrbDraft = orbDraftText !== null && store.draft === orbDraftText
     if (clearOrbDraft) orbDraftText = null
+    const nextLive = centralSettled(store.live, name, '', msg)
+    const clearBusyVoice = store.voiceIssue?.kind === 'central-busy' && !workingOn(nextLive, CENTRAL_CHAT)
     emitStore({
-      live: centralSettled(store.live, name, '', msg),
+      live: nextLive,
       ...(clearOrbDraft ? { draft: '' } : {}),
+      ...(clearBusyVoice ? { voiceIssue: null } : {}),
       responsePreview: firstLineOf(msg),
     })
   }
@@ -264,7 +302,7 @@ export async function askCentral(text: string, options?: { fromOrb?: boolean }):
 export function clearCentralStore(): void {
   if (workingOn(store.live, CENTRAL_CHAT)) return
   orbDraftText = null
-  emitStore({ earlier: [], live: [], error: null, responsePreview: null })
+  emitStore({ earlier: [], live: [], voiceIssue: null, responsePreview: null })
   void window.app.agent.clear().catch(() => undefined)
 }
 
@@ -276,7 +314,7 @@ export function reportCentralResponse(question: string, answer: string): void {
   const name = crypto.randomUUID()
   const next = answered(sent(store.live, name, CENTRAL_CHAT, question), name, answer)
   emitStore({
-    error: null,
+    voiceIssue: null,
     responsePreview: firstLineOf(answer),
     sequence: store.sequence + 1,
     live: next,
@@ -284,26 +322,28 @@ export function reportCentralResponse(question: string, answer: string): void {
   void window.app?.agent?.logExchange?.(question, answer).catch(() => undefined)
 }
 
-async function attemptVoice(action: () => Promise<void>): Promise<void> {
-  emitStore({ error: null })
+async function attemptVoice(source: VoiceSource, attempt: number, action: () => Promise<void>): Promise<void> {
   try {
     await action()
   } catch (err) {
-    const msg = errorMessage(err)
-    noteConnectivityFailure(msg)
-    emitStore({ error: msg, voice: 'idle', responsePreview: firstLineOf(msg) })
+    if (attempt !== voiceAttempt) return
+    const issue = classifyVoiceError(err, currentPlatform(), source)
+    noteConnectivityFailure(issue.detail)
+    emitStore({ voiceIssue: issue, voice: 'idle' })
   }
 }
 
-async function finishVoice(source: 'orb' | 'command'): Promise<void> {
+async function finishVoice(source: VoiceSource, attempt: number): Promise<void> {
   const recording = await recorder.stop()
+  if (attempt !== voiceAttempt) return
   emitStore({ voice: 'transcribing' })
   const text = await window.app.voice.transcribe(recording.audio, recording.mimeType)
+  if (attempt !== voiceAttempt) return
   noteConnectivityRecovered()
-  if (!text) throw new Error('Did not catch that. Try again.')
+  if (!text) throw new VoiceCaptureError('empty', 'Did not catch that. Try again.')
   console.log('[voice] heard:', text)
   // Always populate the command line with the user's transcribed words.
-  emitStore({ voice: 'idle', draft: text, responsePreview: null })
+  emitStore({ voice: 'idle', voiceIssue: null, draft: text, responsePreview: null })
   if (source === 'orb' && !workingOn(store.live, CENTRAL_CHAT)) {
     // Orb auto-submits while keeping the transcribed text visible in the command line until answered.
     void askCentral(text, { fromOrb: true })
@@ -312,42 +352,58 @@ async function finishVoice(source: 'orb' | 'command'): Promise<void> {
 
 /**
  * Press once to start listening (`recording`); press again to stop and transcribe (`transcribing`).
+ * - Rapid repeat clicks while opening the microphone are coalesced instead of silently cancelling
+ *   before microphone availability can be reported.
+ * - When unavailable (no voice provider, prompt open, or Central busy), surfaces a dismissible
+ *   `voiceIssue` instead of silently ignoring the click.
  * - When triggered from `'orb'`, populates the command line with the transcription and auto-submits.
  * - When triggered from `'command'`, populates the command line with the transcription and waits for `Enter`.
  */
-export function toggleVoice(source: 'orb' | 'command' = 'command'): void {
-  if (store.voice === 'recording' || pressed) {
+export function toggleVoice(source: VoiceSource = 'command', context?: VoiceContext): void {
+  if (store.voice === 'recording') {
     const activeSource = voiceSource
-    pressed = false
-    if (recorder.active) void attemptVoice(() => finishVoice(activeSource))
+    const attempt = ++voiceAttempt
+    if (recorder.active) void attemptVoice(activeSource, attempt, () => finishVoice(activeSource, attempt))
     else emitStore({ voice: 'idle' })
     return
   }
-  if (store.voice !== 'idle' || workingOn(store.live, CENTRAL_CHAT)) return
-  pressed = true
+  if (store.voice === 'opening' || store.voice === 'transcribing') return
+  if (context?.hasQuestion) {
+    emitStore({ voiceIssue: voiceUnavailableIssue('question-open', source) })
+    return
+  }
+  if (context?.hasSecretRequest) {
+    emitStore({ voiceIssue: voiceUnavailableIssue('secret-open', source) })
+    return
+  }
+  if (workingOn(store.live, CENTRAL_CHAT)) {
+    emitStore({ voiceIssue: voiceUnavailableIssue('central-running', source) })
+    return
+  }
+  if (context?.hasVoice === false) {
+    emitStore({ voiceIssue: voiceUnavailableIssue('no-provider', source) })
+    return
+  }
+  const attempt = ++voiceAttempt
   voiceSource = source
-  void attemptVoice(async () => {
-    emitStore({ voice: 'opening', responsePreview: null })
-    try {
-      if (!(await window.app.voice.requestMicrophone())) {
-        throw new Error('Microphone access is off. Allow it in System Settings, Privacy & Security, Microphone.')
-      }
-      if (!pressed) return emitStore({ voice: 'idle' })
-      await recorder.start()
-      if (!pressed) {
-        if (recorder.active) void recorder.stop().catch(() => undefined)
-        return emitStore({ voice: 'idle' })
-      }
-    } catch (err) {
-      pressed = false
-      throw err
+  emitStore({ voice: 'opening', voiceIssue: null, responsePreview: null })
+  void attemptVoice(source, attempt, async () => {
+    const platform = currentPlatform()
+    if (!(await window.app.voice.requestMicrophone())) {
+      throw new VoiceCaptureError('permission-denied', microphonePermissionMessage(platform))
     }
-    emitStore({ voice: 'recording' })
+    if (attempt !== voiceAttempt) return
+    await recorder.start(platform)
+    if (attempt !== voiceAttempt) {
+      if (recorder.active) void recorder.stop().catch(() => undefined)
+      return
+    }
+    emitStore({ voice: 'recording', voiceIssue: null })
   })
 }
 
-export function pressVoice(): void {
-  toggleVoice('orb')
+export function pressVoice(context?: VoiceContext): void {
+  toggleVoice('orb', context)
 }
 
 export function releaseVoice(): void {
@@ -359,10 +415,10 @@ export function voiceLevel(): number {
   return recorder.level()
 }
 
-/** Silently aborts an in-progress press when the user drags the Orb to move it instead of toggling voice. */
+/** Silently aborts an in-progress voice attempt (e.g. closing the Orb while opening or listening). */
 export function cancelVoice(): void {
-  if (!pressed && !recorder.active) return
-  pressed = false
+  if (store.voice === 'idle' && !recorder.active) return
+  voiceAttempt++
   if (recorder.active) {
     void recorder.stop().catch(() => undefined)
   }
@@ -376,7 +432,7 @@ export function cancelVoice(): void {
  */
 export function useRequest() {
   const snap = useSyncExternalStore(subscribeCentral, getCentral)
-  const { draft, responsePreview, voice, error, live, earlier, sequence, effortOverride } = snap
+  const { draft, responsePreview, voice, voiceIssue, live, earlier, sequence, effortOverride } = snap
   const shown = useMemo(() => shownOn(live, CENTRAL_CHAT), [live])
   const away = useMemo(() => awayOn(live, CENTRAL_CHAT), [live])
   const working = workingOn(live, CENTRAL_CHAT)
@@ -418,7 +474,9 @@ export function useRequest() {
     responsePreview,
     clearResponsePreview,
     phase,
-    error,
+    voiceIssue,
+    clearVoiceIssue,
+    error: voiceIssue?.detail ?? null,
     busy,
     working,
     shown,

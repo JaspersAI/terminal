@@ -50,7 +50,6 @@ export function Composer(): ReactElement {
     responsePreview,
     clearResponsePreview,
     phase,
-    error,
     busy,
     working,
     shown,
@@ -79,11 +78,7 @@ export function Composer(): ReactElement {
   // clears the preview immediately when idle so the user types fresh.
   const previewText =
     draft === ''
-      ? (voiceStatus ??
-        liveStep ??
-        responsePreview ??
-        (error ? firstLineOf(error) : null) ??
-        (notice?.text ? firstLineOf(notice.text) : null))
+      ? (voiceStatus ?? liveStep ?? responsePreview ?? (notice?.text ? firstLineOf(notice.text) : null))
       : null
   const showingPreview = previewText !== null && draft === ''
 
@@ -279,15 +274,21 @@ export function Composer(): ReactElement {
                             ? 'Listening — press again to transcribe into command line'
                             : 'Press to talk (press Enter to send)'
                     }
-                    disabled={!hasVoice || phase === 'transcribing' || working}
+                    disabled={phase === 'transcribing' || working}
                     onClick={(event) => {
                       event.stopPropagation()
-                      toggleVoice('command')
+                      toggleVoice('command', {
+                        hasVoice,
+                        hasQuestion: question !== null,
+                        hasSecretRequest: secretRequest !== null,
+                      })
                     }}
                     className={`flex h-4 w-4 shrink-0 items-center justify-center transition-colors disabled:opacity-40 ${
                       phase === 'recording'
                         ? 'bg-primary text-primary-foreground'
-                        : 'text-muted-foreground hover:text-foreground'
+                        : !hasVoice
+                          ? 'text-muted-foreground/50 hover:text-foreground'
+                          : 'text-muted-foreground hover:text-foreground'
                     }`}
                   >
                     <svg viewBox="0 0 14 14" fill="none" aria-hidden className="h-3 w-3 stroke-current stroke-[1.4]">
@@ -398,15 +399,21 @@ export function Composer(): ReactElement {
                           ? 'Listening — press again to transcribe into command line'
                           : 'Press to talk (press Enter to send)'
                   }
-                  disabled={!hasVoice || phase === 'transcribing' || working}
+                  disabled={phase === 'transcribing' || working}
                   onClick={(event) => {
                     event.stopPropagation()
-                    toggleVoice('command')
+                    toggleVoice('command', {
+                      hasVoice,
+                      hasQuestion: question !== null,
+                      hasSecretRequest: secretRequest !== null,
+                    })
                   }}
                   className={`flex h-4 w-4 shrink-0 items-center justify-center transition-colors disabled:opacity-40 ${
                     phase === 'recording'
                       ? 'bg-primary text-primary-foreground'
-                      : 'text-muted-foreground hover:text-foreground'
+                      : !hasVoice
+                        ? 'text-muted-foreground/50 hover:text-foreground'
+                        : 'text-muted-foreground hover:text-foreground'
                   }`}
                 >
                   <svg viewBox="0 0 14 14" fill="none" aria-hidden className="h-3 w-3 stroke-current stroke-[1.4]">

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { orbBaseScale, orbIsRadiating, orbVibration } from './orb-motion.ts'
+import { orbBadgePlacement, orbBaseScale, orbIsRadiating, orbVibration } from './orb-motion.ts'
 
 test('orb radiates only when recording and rests in all non-listening phases', () => {
   assert.equal(orbIsRadiating('recording'), true)
@@ -60,4 +60,22 @@ test('voice audio energy amplifies the recording orb light vibration and scale p
   assert.ok(loud.haloOpacity > quiet.haloOpacity)
   assert.ok(loud.waveScale > quiet.waveScale)
   assert.ok(loud.rimGlow > quiet.rimGlow)
+})
+
+test('orbBadgePlacement keeps Orb status and error badges inside viewport bounds on all edges', () => {
+  const bottomCenter = orbBadgePlacement({ orbX: 560, orbY: 620, orbSize: 84, viewportWidth: 1200 })
+  assert.equal(bottomCenter.side, 'above')
+  assert.equal(bottomCenter.shiftX, 0)
+
+  const nearTop = orbBadgePlacement({ orbX: 560, orbY: 44, orbSize: 84, viewportWidth: 1200 })
+  assert.equal(nearTop.side, 'below')
+  assert.equal(nearTop.shiftX, 0)
+
+  const nearLeft = orbBadgePlacement({ orbX: 16, orbY: 400, orbSize: 84, viewportWidth: 1200, badgeWidth: 220 })
+  assert.equal(nearLeft.side, 'above')
+  assert.ok(nearLeft.shiftX > 0, `expected rightward shift near left edge, got ${nearLeft.shiftX}`)
+
+  const nearRight = orbBadgePlacement({ orbX: 1100, orbY: 400, orbSize: 84, viewportWidth: 1200, badgeWidth: 220 })
+  assert.equal(nearRight.side, 'above')
+  assert.ok(nearRight.shiftX < 0, `expected leftward shift near right edge, got ${nearRight.shiftX}`)
 })

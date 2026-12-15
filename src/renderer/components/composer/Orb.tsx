@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactElement } from 'react'
+import { askedIn } from '../../../shared/agent/asking'
 import logo from '../../assets/jaspers-logo-black.png'
 import { useAppState } from '../../lib/state'
-import { orbBaseScale, orbIsRadiating, orbVibration } from './orb-motion'
+import { orbBadgePlacement, orbBaseScale, orbIsRadiating, orbVibration } from './orb-motion'
 import { useRequest, voiceLevel } from './request'
 import { Spring } from './spring'
 
@@ -21,7 +22,9 @@ const DRAG_THRESHOLD_PX = 10
  */
 export function FloatingOrb(): ReactElement {
   const hasVoice = useAppState((s) => s.voice !== null)
-  const { phase, working, toggleVoice } = useRequest()
+  const hasQuestion = useAppState((s) => askedIn(s.questions) !== null)
+  const hasSecretRequest = useAppState((s) => askedIn(s.secretRequests) !== null)
+  const { phase, working, voiceIssue, clearVoiceIssue, toggleVoice } = useRequest()
   const [hovering, setHovering] = useState(false)
   const [pos, setPos] = useState<{ x: number; y: number }>(() => ({
     x: typeof window !== 'undefined' ? Math.max(40, Math.round(window.innerWidth / 2 - ORB_DIAMETER_PX / 2)) : 400,
@@ -98,8 +101,8 @@ export function FloatingOrb(): ReactElement {
     return () => cancelAnimationFrame(frame)
   }, [phase, spring])
 
-  const stateRef = useRef({ hasVoice, working, phase, toggleVoice })
-  stateRef.current = { hasVoice, working, phase, toggleVoice }
+  const stateRef = useRef({ hasVoice, hasQuestion, hasSecretRequest, toggleVoice })
+  stateRef.current = { hasVoice, hasQuestion, hasSecretRequest, toggleVoice }
 
   // Keep the native top-layer Orb overlay synchronized so the Orb stays in front of native core/browser views.
   useEffect(() => {
@@ -118,9 +121,12 @@ export function FloatingOrb(): ReactElement {
       if (event.kind === 'move' && typeof event.x === 'number' && typeof event.y === 'number') {
         setPos({ x: event.x, y: event.y })
       } else if (event.kind === 'click') {
-        if (stateRef.current.hasVoice && (!stateRef.current.working || stateRef.current.phase === 'recording')) {
-          stateRef.current.toggleVoice('orb')
-        }
+        const current = stateRef.current
+        current.toggleVoice('orb', {
+          hasVoice: current.hasVoice,
+          hasQuestion: current.hasQuestion,
+          hasSecretRequest: current.hasSecretRequest,
+        })
       }
     })
     return () => {
@@ -203,12 +209,51 @@ export function FloatingOrb(): ReactElement {
       // ignore
     }
     if (!drag || drag.dragging) return
-    if (hasVoice && (!working || phase === 'recording')) toggleVoice('orb')
+    toggleVoice('orb', { hasVoice, hasQuestion, hasSecretRequest })
   }
 
   const activeShadow = orbIsRadiating(phase)
     ? 'shadow-[0_0_22px_3px_rgba(255,255,255,0.32),0_14px_24px_-10px_rgba(0,0,0,0.6)]'
     : 'shadow-[0_14px_24px_-10px_rgba(0,0,0,0.6)] hover:shadow-[0_22px_34px_-12px_rgba(0,0,0,0.55)]'
+
+  const orbBlocked = !hasVoice || hasQuestion || hasSecretRequest || (working && phase !== 'recording')
+  const orbLabel = !hasVoice
+    ? 'Add a voice provider in Settings to talk'
+    : hasQuestion
+      ? 'Finish or close the prompt at the top before using voice'
+      : hasSecretRequest
+        ? 'Finish or close the key prompt at the top before using voice'
+        : working && phase !== 'recording'
+          ? 'Central is running — press Stop before speaking a new command'
+          : phase === 'opening'
+            ? 'Opening microphone…'
+            : phase === 'recording'
+              ? 'Stop listening and send'
+              : phase === 'transcribing'
+                ? 'Transcribing…'
+                : 'Press to talk'
+
+  const orbTitle = phase === 'recording' ? 'Listening — press again to send' : orbLabel
+
+  const orbStatusText =
+    phase === 'opening'
+      ? 'Opening mic…'
+      : phase === 'recording'
+        ? 'Listening — click to send'
+        : phase === 'transcribing'
+          ? 'Transcribing…'
+          : null
+
+  const orbIssue = voiceIssue?.source === 'orb' ? voiceIssue : null
+  const badgePlacement = orbBadgePlacement({
+    orbX: pos.x,
+    orbY: pos.y,
+    orbSize: ORB_DIAMETER_PX,
+    viewportWidth: typeof window !== 'undefined' ? window.innerWidth : 1200,
+  })
+  const badgeCaution =
+    orbIssue !== null &&
+    (orbIssue.kind === 'no-provider' || orbIssue.kind === 'central-busy' || orbIssue.kind === 'empty')
 
   return (
     <div
@@ -218,6 +263,43 @@ export function FloatingOrb(): ReactElement {
       style={{ left: `${pos.x}px`, top: `${pos.y}px`, width: `${ORB_DIAMETER_PX}px`, height: `${ORB_DIAMETER_PX}px` }}
       className="fixed z-50 select-none"
     >
+      {(orbStatusText !== null || orbIssue !== null) && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-orb-feedback=""
+          style={{
+            left: `calc(50% + ${badgePlacement.shiftX}px)`,
+            ...(badgePlacement.side === 'above' ? { bottom: 'calc(100% + 10px)' } : { top: 'calc(100% + 10px)' }),
+          }}
+          className="absolute z-10 flex max-w-60 -translate-x-1/2 items-center gap-1.5 border border-border bg-background/95 px-2 py-1 text-[11px] leading-4 text-foreground shadow-lg whitespace-nowrap"
+        >
+          {orbStatusText !== null ? (
+            <span>{orbStatusText}</span>
+          ) : (
+            orbIssue !== null && (
+              <>
+                <span
+                  aria-hidden
+                  className={`h-1.5 w-1.5 shrink-0 ${badgeCaution ? 'bg-warning' : 'bg-destructive'}`}
+                />
+                <span className="truncate font-medium">{orbIssue.title}</span>
+                <button
+                  type="button"
+                  aria-label="Dismiss voice notice"
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    clearVoiceIssue()
+                  }}
+                  className="ml-0.5 flex h-4 w-4 shrink-0 items-center justify-center text-muted-foreground hover:text-foreground"
+                >
+                  ×
+                </button>
+              </>
+            )
+          )}
+        </div>
+      )}
       <span
         ref={waveRef}
         aria-hidden
@@ -236,24 +318,10 @@ export function FloatingOrb(): ReactElement {
         ref={button}
         type="button"
         id="talk"
-        aria-label={
-          working && phase !== 'recording'
-            ? 'Central is running — press Stop before speaking a new command'
-            : phase === 'recording'
-              ? 'Stop listening and send'
-              : 'Press to talk'
-        }
-        title={
-          !hasVoice
-            ? 'Add a voice provider in Settings to talk'
-            : working && phase !== 'recording'
-              ? 'Central is running — press Stop before speaking a new command'
-              : phase === 'recording'
-                ? 'Listening — press again to send'
-                : 'Press to talk'
-        }
+        aria-label={orbLabel}
+        title={orbTitle}
         disabled={phase === 'transcribing'}
-        aria-disabled={phase === 'transcribing' || (working && phase !== 'recording')}
+        aria-disabled={phase === 'transcribing' || orbBlocked}
         style={{ width: `${ORB_DIAMETER_PX}px`, height: `${ORB_DIAMETER_PX}px` }}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
@@ -267,7 +335,7 @@ export function FloatingOrb(): ReactElement {
           spring.set({ x: 0, y: 0 })
         }}
         className={`relative touch-none select-none overflow-hidden rounded-full bg-[#111111] transition-shadow duration-300 ${
-          working && phase !== 'recording' ? 'cursor-not-allowed opacity-50' : ''
+          orbBlocked ? 'opacity-65' : ''
         } ${activeShadow}`}
       >
         <img src={logo} alt="" draggable={false} className="pointer-events-none h-full w-full object-cover" />

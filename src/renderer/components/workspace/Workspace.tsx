@@ -30,6 +30,7 @@ import { ProfileBanner } from './ProfileBanner'
 import { TabBar } from './TabBar'
 import { UpdateBanner } from './UpdateBanner'
 import { UpdateButton } from './UpdateButton'
+import { VoiceBanner } from './VoiceBanner'
 
 interface Props {
   onOpenRooms?: () => void
@@ -207,6 +208,7 @@ export function Workspace({ onOpenRooms }: Props): ReactElement {
         </div>
       </header>
       <ConnectivityBanner />
+      <VoiceBanner />
       <ProfileBanner />
       <UpdateBanner />
       <div className="relative min-h-0 flex-1">

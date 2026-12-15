@@ -9,6 +9,7 @@ import { replicaShare } from '../../lib/replica'
 import { subscribeLive } from '../../lib/live'
 import { dispatch, useAppState } from '../../lib/state'
 import { BUILT_IN_VIEWS } from '../../views'
+import { microphonePermissionMessage } from '../../../shared/llm/voice'
 import { Recorder } from '../composer/recorder'
 import { send } from './send'
 import { noteError, noteFromView } from '../../lib/eye'
@@ -334,9 +335,9 @@ function PluginView({
         case 'voice.start':
           if (!microphone) throw new Error(`Declare "microphone" in ${plugin}'s capabilities to listen.`)
           if (!(await window.app.voice.requestMicrophone())) {
-            throw new Error('Microphone access is off. Allow it in System Settings, Privacy & Security, Microphone.')
+            throw new Error(microphonePermissionMessage(window.app.platform))
           }
-          return recorder.start()
+          return recorder.start(window.app.platform)
         case 'voice.stop': {
           const recording = await recorder.stop()
           return recording.durationMs < 400 ? '' : window.app.voice.transcribe(recording.audio, recording.mimeType)

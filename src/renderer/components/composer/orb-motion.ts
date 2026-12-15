@@ -69,3 +69,33 @@ export function orbVibration(phase: Phase, elapsedMs: number, audioLevel = 0): O
     rimGlow: Number(Math.min(0.85, 0.34 + 0.26 * energy + 0.2 * level).toFixed(3)),
   }
 }
+
+export interface OrbBadgePlacement {
+  /** Whether the badge sits above or below the Orb so it stays inside the viewport. */
+  side: 'above' | 'below'
+  /** Horizontal offset in px relative to the Orb's center so the badge does not clip off-screen. */
+  shiftX: number
+}
+
+/**
+ * Places a compact status/error badge directly above the Orb (or below when near the top bar) and
+ * clamps it horizontally within the viewport so dragged Orbs near any edge keep feedback readable.
+ */
+export function orbBadgePlacement(options: {
+  orbX: number
+  orbY: number
+  orbSize: number
+  viewportWidth: number
+  badgeWidth?: number
+  minTopClearance?: number
+  edgePad?: number
+}): OrbBadgePlacement {
+  const { orbX, orbY, orbSize, viewportWidth, badgeWidth = 220, minTopClearance = 84, edgePad = 12 } = options
+  const side: 'above' | 'below' = orbY >= minTopClearance ? 'above' : 'below'
+  const centerX = orbX + orbSize / 2
+  const half = badgeWidth / 2
+  const minCenter = edgePad + half
+  const maxCenter = Math.max(minCenter, viewportWidth - edgePad - half)
+  const clampedCenter = Math.max(minCenter, Math.min(maxCenter, centerX))
+  return { side, shiftX: Math.round(clampedCenter - centerX) }
+}
