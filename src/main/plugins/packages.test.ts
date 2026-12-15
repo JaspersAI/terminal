@@ -41,14 +41,10 @@ async function tarball(name: string, version: string, spec: Spec): Promise<Buffe
   )
   await fsp.writeFile(path.join(pkg, 'index.js'), `module.exports = '${name}@${version}'\n`)
   if (spec.bytes) await fsp.writeFile(path.join(pkg, 'data.txt'), 'x'.repeat(spec.bytes))
-  const chunks: Buffer[] = []
-  await new Promise<void>((resolve, reject) => {
-    tar
-      .c({ gzip: true, cwd: work, portable: true }, ['package'])
-      .on('data', (chunk: Buffer) => chunks.push(chunk))
-      .on('end', resolve)
-      .on('error', reject)
-  })
+  const chunks: Uint8Array[] = []
+  for await (const chunk of tar.c({ gzip: true, cwd: work, portable: true }, ['package'])) {
+    chunks.push(chunk)
+  }
   await fsp.rm(work, { recursive: true, force: true })
   return Buffer.concat(chunks)
 }

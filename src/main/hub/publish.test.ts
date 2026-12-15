@@ -36,7 +36,7 @@ async function entries(archive: Buffer): Promise<string[]> {
   const file = path.join(root, 'archive.tar.gz')
   fs.writeFileSync(file, archive)
   const listed: string[] = []
-  await tar.t({ file, onReadEntry: (entry) => listed.push(entry.path) })
+  await tar.t({ file, onEntry: (entry) => listed.push(entry.path) })
   return listed.sort()
 }
 

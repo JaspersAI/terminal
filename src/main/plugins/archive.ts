@@ -126,45 +126,18 @@ function zipType(entry: yauzl.Entry): EntryType {
 
 const TAR_FILES = new Set(['File', 'OldFile', 'ContiguousFile'])
 
-function untar(file: string, place: Place, counter: () => Transform): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const source = fs.createReadStream(file)
-    const parser = new tar.Parser({ strict: true })
-    const writes: Promise<void>[] = []
-    let failed = false
-    const active = new Set<tar.ReadEntry>()
-    const fail = (error: unknown): void => {
-      if (failed) return
-      failed = true
-      source.destroy()
-      parser.abort(error instanceof Error ? error : new Error(String(error)))
-      for (const entry of active) entry.destroy()
-      void Promise.allSettled(writes).then(() => reject(error))
-    }
-    parser.on('entry', (entry: tar.ReadEntry) => {
-      if (failed) return entry.resume()
+async function untar(file: string, place: Place, counter: () => Transform): Promise<void> {
+  const source = fs.createReadStream(file)
+  try {
+    for await (const entry of tar.entries(source, { strict: true })) {
       const type: EntryType = TAR_FILES.has(entry.type) ? 'file' : entry.type === 'Directory' ? 'directory' : 'other'
-      let target: string | null
-      try {
-        target = place(entry.path, type)
-      } catch (error) {
-        entry.resume()
-        return fail(error)
-      }
-      if (target === null) return entry.resume()
-      active.add(entry)
-      const write = pipeline(entry, counter(), fs.createWriteStream(target, { flags: 'wx', mode: 0o644 }))
-      writes.push(write.finally(() => active.delete(entry)).catch((error: unknown) => fail(error)))
-    })
-    parser.on('error', fail)
-    parser.on('end', () => {
-      void Promise.all(writes).then(() => {
-        if (!failed) resolve()
-      })
-    })
-    source.on('error', fail)
-    source.pipe(parser)
-  })
+      const target = place(entry.path, type)
+      if (target === null) continue
+      await pipeline(entry.body, counter(), fs.createWriteStream(target, { flags: 'wx', mode: 0o644 }))
+    }
+  } finally {
+    source.destroy()
+  }
 }
 
 function sizeText(bytes: number): string {
