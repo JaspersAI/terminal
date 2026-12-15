@@ -36,6 +36,7 @@ import type { ConnectionInfo, ConnectionTool } from '../../shared/state'
 import { addNotice } from '../app/notices'
 import { checkForUpdates } from '../app/updates'
 import { connectionsOf, getConnection, missingOf, secretValues, setInfo, statusFor } from './connections'
+import { callToolWithFreshSchema, listAllTools, type ToolMetadata } from './mcp-tools'
 import { oauthProvider } from './oauth'
 import { refreshOnce, streamableHttpFetch, type StreamableHttpOptions } from './oauth-refresh'
 import { accountAddress, asAccount, callAsAccount, jaspersWakeDelayMs, signedIn } from '../jaspers/jaspers'
@@ -64,6 +65,10 @@ interface Live {
   transport: Transport
   /** Every tool the connection offers, the ones only its page may call included, each with its page and callers. */
   tools: Map<string, ToolApp>
+  /** Compiled outputSchema validators and task flags from the latest `tools/list` snapshot. */
+  toolMetadata: ToolMetadata
+  /** In-flight `tools/list` refresh so concurrent schema mismatches share one request. */
+  refreshingTools?: Promise<ToolMetadata>
   viaJaspers: boolean
   /** True when the handshake completed via `fallbackTools` after a 403 subscription refusal. */
   deferredSubscription?: boolean
@@ -215,16 +220,11 @@ async function connectOne(id: string, retry = 0): Promise<void> {
         // A server that gains or loses a tool while connected says so, and what it offers is published
         // again. Only for the client still held: one that was replaced has nothing to say.
         onChanged: () => {
-          if (clients.get(id)?.client !== client) return
-          void listAll(client)
-            .then((listed) => {
-              const live = clients.get(id)
-              if (live?.client !== client) return
-              const { tree, all } = readTools(offeredTools(spec, listed).tools)
-              live.tools = all
-              setInfo(id, { tools: tree })
-            })
-            .catch((err: unknown) => console.warn(`[mcp ${id}] tools: ${err instanceof Error ? err.message : err}`))
+          const live = clients.get(id)
+          if (live?.client !== client) return
+          void refreshTools(id, live, spec, plugin).catch((err: unknown) =>
+            console.warn(`[mcp ${id}] tools: ${err instanceof Error ? err.message : err}`),
+          )
         },
       },
     },
@@ -239,7 +239,7 @@ async function connectOne(id: string, retry = 0): Promise<void> {
       },
     })
     await client.connect(transport)
-    const listed = await listAll(client)
+    const { listed, metadata } = await listAllTools(client)
     if (attempts.get(id) !== attempt) {
       await client.close()
       return
@@ -251,7 +251,7 @@ async function connectOne(id: string, retry = 0): Promise<void> {
     const instructions =
       client.getInstructions()?.trim() || (deferredSubscription ? siblingInstructionsFor(id, plugin) : null) || null
     if (!deferredSubscription) listedTools.set(id, listed)
-    clients.set(id, { client, transport, tools: all, viaJaspers, deferredSubscription })
+    clients.set(id, { client, transport, tools: all, toolMetadata: metadata, viaJaspers, deferredSubscription })
     failedAt.delete(id)
     notifiedUpdateRequired.delete(id)
     setInfo(id, {
@@ -477,20 +477,30 @@ export function followSignIn(): void {
   }
 }
 
-/** A server with many tools lists them a page at a time; this many pages is a server that is not going to stop. */
-const PAGES_MAX = 50
-
-/** Every tool a server lists, across however many pages it lists them in. */
-async function listAll(client: Client): Promise<ListedTool[]> {
-  const tools: ListedTool[] = []
-  let cursor: string | undefined
-  for (let page = 0; page < PAGES_MAX; page++) {
-    const listed = await client.listTools(cursor ? { cursor } : undefined)
-    tools.push(...listed.tools.map(toolInfo))
-    cursor = listed.nextCursor
-    if (!cursor) break
-  }
-  return tools
+/**
+ * Re-reads `tools/list` on a live connection, updating both its compiled output-schema validators
+ * and the published state tree. Concurrent callers share one in-flight refresh.
+ */
+function refreshTools(id: string, live: Live, spec: Connection, plugin: string): Promise<ToolMetadata> {
+  if (live.refreshingTools) return live.refreshingTools
+  const run = (async (): Promise<ToolMetadata> => {
+    const { listed, metadata } = await listAllTools(live.client)
+    live.toolMetadata = metadata
+    if (clients.get(id) === live) {
+      const { tree, all } = readTools(offeredTools(spec, listed).tools)
+      live.tools = all
+      if (!live.deferredSubscription) listedTools.set(id, listed)
+      setInfo(id, { tools: tree })
+      if (!live.deferredSubscription) {
+        enrichDeferredSiblings(id, plugin, listed, getState().connections[id]?.instructions ?? null)
+      }
+    }
+    return metadata
+  })().finally(() => {
+    if (live.refreshingTools === run) live.refreshingTools = undefined
+  })
+  live.refreshingTools = run
+  return run
 }
 
 function cancelRetry(id: string): void {
@@ -612,14 +622,22 @@ export async function call(
   const declared = (): ConnectionTool | undefined => getState().connections[id]?.tools.find((t) => t.name === tool)
   // A server that reports progress is working: each report starts the wait over, so a long call is
   // held to its silences rather than to its whole length, the way a streamed reply is.
-  const send = (client: Client): Promise<unknown> => {
+  const send = (current: Live): Promise<unknown> => {
     const schema = declared()?.inputSchema
-    return client.callTool({ name: tool, arguments: schema ? prepareMcpArguments(schema, args) : args }, undefined, {
-      signal: opts.signal,
-      timeout: opts.timeoutMs,
-      resetTimeoutOnProgress: true,
-      onprogress: () => {},
-    })
+    return callToolWithFreshSchema(
+      current.client,
+      { name: tool, arguments: schema ? prepareMcpArguments(schema, args) : args },
+      {
+        signal: opts.signal,
+        timeout: opts.timeoutMs,
+        resetTimeoutOnProgress: true,
+        onprogress: () => {},
+      },
+      {
+        getMetadata: () => current.toolMetadata,
+        refresh: () => refreshTools(id, current, entry.spec, entry.plugin),
+      },
+    )
   }
   let result: unknown
   try {
@@ -663,7 +681,7 @@ export async function readPage(id: string, uri: string): Promise<{ html: string;
   if (!live) throw unavailable(id)
   const entry = getConnection(id)
   if (!entry) throw new Error(`connection_unavailable: ${id} is no longer declared by any plugin.`)
-  return pageOf(await asked(id, live, entry.spec, (client) => client.readResource({ uri })), uri)
+  return pageOf(await asked(id, live, entry.spec, (current) => current.client.readResource({ uri })), uri)
 }
 
 /**
@@ -675,7 +693,7 @@ async function asked<T>(
   id: string,
   live: Live,
   spec: Connection,
-  send: (client: Client) => Promise<T>,
+  send: (live: Live) => Promise<T>,
   signal?: AbortSignal,
 ): Promise<T> {
   let sentToClient = false
@@ -683,7 +701,7 @@ async function asked<T>(
     sentToClient = false
     const callClient = (): Promise<T> => {
       sentToClient = true
-      return send(current.client)
+      return send(current)
     }
     if (spec.auth !== 'oauth') return callClient()
     try {
@@ -837,16 +855,6 @@ function build(
     authProvider: connection.auth === 'oauth' && !viaJaspers ? oauthProvider(id) : undefined,
     fetch: streamableHttpFetch(baseFetch, { viaJaspers, ...httpOpts }),
   })
-}
-
-/** A tool as its server listed it. Its `_meta` rides along, since that is where it names its page and its callers. */
-function toolInfo(tool: { name: string; description?: string; inputSchema?: unknown; _meta?: unknown }): ListedTool {
-  return {
-    name: tool.name,
-    description: tool.description ?? '',
-    inputSchema: (tool.inputSchema as Record<string, unknown>) ?? { type: 'object', properties: {} },
-    ...(tool._meta === undefined ? {} : { meta: tool._meta }),
-  }
 }
 
 /** Whatever a server or a transport says, with every secret value taken back out of it. */

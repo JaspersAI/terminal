@@ -92,6 +92,17 @@ test('any other failure, or a tool the connection does not list, is left as the 
   assert.equal(withParameters('MCP error -32602: Invalid arguments', undefined), 'MCP error -32602: Invalid arguments')
 })
 
+test('output-schema validation errors are not mislabeled as bad tool arguments', () => {
+  const messages = [
+    "MCP error -32602: Structured content does not match the tool's output schema: data must have required property 'result'",
+    'MCP error -32600: Tool get_guide has an output schema but did not return structured content',
+    'MCP error -32602: Failed to validate structured content: unexpected token',
+  ]
+  for (const msg of messages) {
+    assert.equal(withParameters(msg, GUIDE), msg)
+  }
+})
+
 test('a long schema is cut, and says where the whole of it is', () => {
   const big = { ...GUIDE, inputSchema: { type: 'object', description: 'x'.repeat(5000) } }
   const told = withParameters('MCP error -32602: Invalid arguments', big)

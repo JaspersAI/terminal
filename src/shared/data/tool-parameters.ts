@@ -182,6 +182,8 @@ const SCHEMA_MAX = 3000
 
 const ARGUMENT_REFUSAL =
   /validation error|invalid arguments?|invalid input|invalid parameters?|invalid value|invalid_type|invalid_enum_value|required property|field required|missing required|is required|required positional arguments?|is not one of|must be|input should be|greater than|less than|out of range|too_big|too_small|unknown topic|unknown arguments?|unknown parameters?|unexpected arguments?|unexpected keyword argument|unexpected property|unrecognized_keys|additional properties|-32602/i
+const OUTPUT_SCHEMA_FAILURE =
+  /structured content does not match|failed to validate structured content|has an output schema but did not return structured content/i
 
 /**
  * A server's refusal of the arguments a tool was called with, with what the tool takes after it, so
@@ -191,7 +193,7 @@ const ARGUMENT_REFUSAL =
 export function withParameters(message: string, tool: ConnectionTool | undefined): string {
   if (!tool) return message
   const prefix = `\n${tool.name} takes: `
-  if (message.includes(prefix) || !ARGUMENT_REFUSAL.test(message)) return message
+  if (message.includes(prefix) || OUTPUT_SCHEMA_FAILURE.test(message) || !ARGUMENT_REFUSAL.test(message)) return message
   const schema = JSON.stringify(tool.inputSchema)
   const shown =
     schema.length > SCHEMA_MAX ? `${schema.slice(0, SCHEMA_MAX)}… (cut; describe_source has it whole)` : schema
