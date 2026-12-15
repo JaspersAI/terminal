@@ -19,6 +19,7 @@ import { useEarlier, useNoticeTimer } from '../components/composer/conversation'
 import { CENTRAL_RUNNING_PLACEHOLDER } from '../components/composer/live'
 import { OnboardingCard } from '../components/composer/OnboardingCard'
 import { pasteLinks } from '../components/composer/paste'
+import { PHASE_TEXT } from '../components/composer/phase'
 import { QuestionField } from '../components/composer/QuestionField'
 import { useRequest } from '../components/composer/request'
 import { SecretField } from '../components/composer/SecretField'
@@ -225,6 +226,17 @@ export function Chat({ panel }: ViewProps): ReactElement {
             }}
             className="flex flex-col border border-border bg-background focus-within:border-foreground"
           >
+            {(phase === 'opening' || phase === 'recording' || phase === 'transcribing') && (
+              <div
+                role="status"
+                aria-live="polite"
+                data-docked-voice-status=""
+                className="flex items-center gap-1.5 border-b border-border px-2 py-0.5 text-[11px] text-muted-foreground"
+              >
+                <span aria-hidden className="h-1.5 w-1.5 shrink-0 bg-foreground" />
+                <span>{PHASE_TEXT[phase]}</span>
+              </div>
+            )}
             {(attachments.files.length > 0 || attachments.reading > 0) && (
               <div className="flex flex-wrap items-center gap-1 px-1.5 pt-1">
                 {attachments.files.map((file) => (
@@ -328,12 +340,20 @@ export function Chat({ panel }: ViewProps): ReactElement {
                         ? 'Listening — press again to transcribe into command line'
                         : 'Press to talk (press Enter to send)'
                 }
-                disabled={!hasVoice || phase === 'transcribing' || working}
-                onClick={() => toggleVoice('command')}
+                disabled={phase === 'transcribing' || working}
+                onClick={() =>
+                  toggleVoice('command', {
+                    hasVoice,
+                    hasQuestion: question !== null,
+                    hasSecretRequest: secretRequest !== null,
+                  })
+                }
                 className={`my-[2px] flex h-4 w-4 shrink-0 items-center justify-center transition-colors disabled:opacity-40 ${
                   phase === 'recording'
                     ? 'bg-primary text-primary-foreground'
-                    : 'text-muted-foreground hover:text-foreground'
+                    : !hasVoice
+                      ? 'text-muted-foreground/50 hover:text-foreground'
+                      : 'text-muted-foreground hover:text-foreground'
                 }`}
               >
                 <svg viewBox="0 0 14 14" fill="none" aria-hidden className="h-3 w-3 stroke-current stroke-[1.4]">

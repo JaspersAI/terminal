@@ -1,6 +1,7 @@
-import { useState, type FormEvent, type ReactElement } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactElement } from 'react'
 import { accountLabel } from '../../../shared/collab/collab'
 import { JASPERS, PROVIDERS, findProvider, signsIn, takesModel } from '../../../shared/llm/providers'
+import { summarizeAudioInputs, type AudioInputSummary } from '../../../shared/llm/voice'
 import type { ProviderKind } from '../../../shared/state'
 import { errorMessage } from '../../lib/errors'
 import { FAST_MODEL_HINT, useProviderForm } from '../../lib/provider-form'
@@ -238,6 +239,7 @@ function ProviderSection({ kind, title, blurb, onSaved }: SectionProps): ReactEl
             </div>
           </Row>
         )}
+        {kind === 'voice' && <MicrophoneStatusRow />}
       </div>
 
       {provider && (
@@ -267,5 +269,78 @@ function ProviderSection({ kind, title, blurb, onSaved }: SectionProps): ReactEl
         </div>
       )}
     </form>
+  )
+}
+
+/**
+ * Passive microphone detection row for Settings > LLM > Voice: queries `enumerateDevices()` without
+ * triggering an OS permission prompt and updates live on `devicechange`, so a user troubleshooting
+ * a missing microphone sees immediately whether an audio input device is available.
+ */
+function MicrophoneStatusRow(): ReactElement | null {
+  const [summary, setSummary] = useState<AudioInputSummary | null>(null)
+  const [checking, setChecking] = useState(false)
+  const mounted = useRef(true)
+
+  const check = useCallback(() => {
+    const media = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined
+    const platform = typeof window !== 'undefined' ? window.app?.platform : undefined
+    if (!media?.enumerateDevices) {
+      setSummary(summarizeAudioInputs([], platform))
+      return
+    }
+    setChecking(true)
+    void media
+      .enumerateDevices()
+      .then((devices) => {
+        if (mounted.current) setSummary(summarizeAudioInputs(devices, platform))
+      })
+      .catch(() => {
+        if (mounted.current) setSummary(summarizeAudioInputs([], platform))
+      })
+      .finally(() => {
+        if (mounted.current) setChecking(false)
+      })
+  }, [])
+
+  useEffect(() => {
+    mounted.current = true
+    check()
+    const media = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined
+    if (!media?.addEventListener) {
+      return () => {
+        mounted.current = false
+      }
+    }
+    media.addEventListener('devicechange', check)
+    return () => {
+      mounted.current = false
+      media.removeEventListener('devicechange', check)
+    }
+  }, [check])
+
+  if (!summary) return null
+
+  return (
+    <Row
+      label="Microphone"
+      hint={
+        summary.available
+          ? 'Used when you press the microphone button or the floating Orb.'
+          : 'Voice providers transcribe audio from a microphone connected to this computer.'
+      }
+    >
+      <div
+        className="flex flex-wrap items-center justify-end gap-3"
+        data-voice-mic-status={summary.available ? 'ready' : 'missing'}
+      >
+        <span className={`text-right text-sm ${summary.available ? 'text-foreground' : 'text-warning'}`}>
+          {summary.label}
+        </span>
+        <button type="button" disabled={checking} onClick={check} className={BUTTON}>
+          {checking ? 'Checking…' : 'Recheck'}
+        </button>
+      </div>
+    </Row>
   )
 }
