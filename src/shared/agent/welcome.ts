@@ -414,11 +414,11 @@ const PLUGIN_CATALOG: readonly CatalogPlugin[] = [
       'Interactive SEC filing and earnings call research workspace with multi-step plans and verified citations.',
     auth: 'Jaspers One',
     base: 3,
-    defaultWhy: 'Runs parallel SEC filing analysts inside a dedicated room with verified source citations.',
+    defaultWhy: 'Runs multi-step SEC filing and earnings call research plans with verified source citations.',
     reasons: {
       fundamental: {
         weight: 9,
-        why: 'Parallel single-name analysts over 10 years of SEC filings with verified quotes.',
+        why: 'Multi-step SEC filing and earnings call research with verified citations.',
       },
       'filings-screen': { weight: 10, why: 'Deep cited filing research rooms grounded in primary SEC disclosures.' },
       'us-equities': { weight: 6, why: 'Synthesizes multi-year 10-K, 10-Q, and risk-factor history per company.' },
