@@ -304,7 +304,7 @@ function StepForm({ index, onBack, onNext }: StepFormProps): ReactElement {
 
 /**
  * The Jaspers One path on the language model step: one press for the model, voice, web search, and
- * the Research Agents plugin. Main sets the three providers up as the sign-in lands and installs
+ * the Jaspers Research plugin. Main sets the three providers up as the sign-in lands and installs
  * the plugin in the background, so the step after it is Plugins; Back from there lands here signed
  * in, with the way on.
  */
@@ -347,7 +347,7 @@ function SignInWithJaspers({ onDone }: { onDone: () => void }): ReactElement {
         Sign in with Jaspers
       </h3>
       <p className="mt-0.5 text-xs text-muted-foreground">
-        Models, voice, web search, and the Research Agents plugin, in one step. It opens your browser.
+        Models, voice, web search, and the Jaspers Research plugin, in one step. It opens your browser.
       </p>
       <div className="mt-3 flex flex-wrap items-center gap-3">
         {jaspers.signedIn ? (
@@ -424,7 +424,7 @@ function PluginsStep({ index, onBack }: { index: number; onBack: () => void }): 
           title="Plugins"
           blurb={
             usingJaspers
-              ? 'The Research Agents plugin comes with your Jaspers sign-in. Nothing else is installed until you press Install. Settings > Plugins keeps this list for later.'
+              ? 'The Jaspers Research plugin comes with your Jaspers sign-in. Nothing else is installed until you press Install. Settings > Plugins keeps this list for later.'
               : 'Nothing is installed until you press Install. Settings > Plugins keeps this list for later.'
           }
         />
