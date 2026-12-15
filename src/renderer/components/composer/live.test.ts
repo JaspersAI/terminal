@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { AgentEvent } from '../../../shared/agent/agent.ts'
+import { CENTRAL_CHAT } from '../../../shared/agent/history.ts'
 import {
   answered,
   awayOn,
   beginAsk,
+  centralActiveLine,
+  centralHeard,
+  centralSeeded,
+  centralSettled,
   dismissed,
   failed,
   heard,
@@ -387,4 +392,123 @@ test('answered and failed stamp completion timestamps on finished live exchanges
       ['a', 1_700_000_002_000],
     ],
   )
+})
+
+test('centralHeard tracks Central runs across windows, ignores non-central starts, and settles on done, failed, or stopped', () => {
+  // Room and background task starts do not mark Central as working.
+  let list: LiveExchange[] = []
+  list = centralHeard(list, {
+    kind: 'start',
+    runId: 'run-room',
+    origin: 'user',
+    workspaceId: 'w1',
+    label: 'f1 ',
+    loop: 'f1',
+    on: 'e1',
+    request: 'room prompt',
+  })
+  list = centralHeard(list, {
+    kind: 'start',
+    runId: 'run-task',
+    origin: 'task',
+    workspaceId: 'w1',
+    label: 'task t1',
+  })
+  assert.equal(list.length, 0)
+  assert.equal(workingOn(list, CENTRAL_CHAT), false)
+
+  // A Central run started in another window appears immediately as working.
+  list = centralHeard(list, {
+    kind: 'start',
+    runId: 'run-c1',
+    origin: 'user',
+    workspaceId: 'w1',
+    label: '',
+    ask: 'remote-ask',
+    central: true,
+    request: 'export comparison to md',
+  })
+  assert.equal(workingOn(list, CENTRAL_CHAT), true)
+  assert.equal(list[0]?.question, 'export comparison to md')
+  assert.equal(list[0]?.runId, 'run-c1')
+
+  // Stopping removes the running row and unblocks Central.
+  list = centralHeard(list, { kind: 'stopped', runId: 'run-c1' })
+  assert.equal(list.length, 0)
+  assert.equal(workingOn(list, CENTRAL_CHAT), false)
+
+  // Local Central ask attaches runId on start and settles idempotently on done + centralSettled.
+  list = sent([], 'local-ask', CENTRAL_CHAT, 'summarize rooms')
+  list = centralHeard(list, {
+    kind: 'start',
+    runId: 'run-c2',
+    origin: 'user',
+    workspaceId: 'w1',
+    label: '',
+    ask: 'local-ask',
+    central: true,
+    request: 'summarize rooms',
+  })
+  assert.equal(list.length, 1)
+  assert.equal(list[0]?.runId, 'run-c2')
+
+  list = centralHeard(list, { kind: 'done', runId: 'run-c2', text: 'All summarized.' }, 1_700_000_010_000)
+  assert.equal(workingOn(list, CENTRAL_CHAT), false)
+  assert.equal(list[0]?.answer, 'All summarized.')
+  assert.equal(list[0]?.at, 1_700_000_010_000)
+  // A subsequent centralSettled after the done event is a clean no-op.
+  assert.equal(centralSettled(list, 'local-ask', 'All summarized.', null, 1_700_000_020_000), list)
+
+  // Direct commands that never emit start (like /new or @room_N) settle via centralSettled.
+  let direct = sent([], 'direct-ask', CENTRAL_CHAT, '/new')
+  direct = centralSettled(direct, 'direct-ask', 'Started a new conversation.', null, 1_700_000_030_000)
+  assert.equal(workingOn(direct, CENTRAL_CHAT), false)
+  assert.equal(direct[0]?.answer, 'Started a new conversation.')
+})
+
+test('centralSeeded restores in-flight Central runs on reload without duplicating tracked or ended runs', () => {
+  const endedRuns = new Set(['run-ended'])
+  const seeded = centralSeeded(
+    [],
+    [
+      { runId: 'run-room', request: 'room task' },
+      { runId: 'run-ended', central: true, ask: 'a0', request: 'old task' },
+      { runId: 'run-live', central: true, ask: 'a1', request: 'export report' },
+    ],
+    endedRuns,
+  )
+  assert.equal(seeded.length, 1)
+  assert.equal(seeded[0]?.runId, 'run-live')
+  assert.equal(seeded[0]?.question, 'export report')
+  assert.equal(workingOn(seeded, CENTRAL_CHAT), true)
+  // Seeding again with the same run does not duplicate it.
+  assert.equal(
+    centralSeeded(seeded, [{ runId: 'run-live', central: true, ask: 'a1', request: 'export report' }]),
+    seeded,
+  )
+})
+
+test('centralActiveLine reflects the active step, thought, or streaming reply while Central works', () => {
+  assert.equal(centralActiveLine([]), null)
+  let list = sent([], 'a1', CENTRAL_CHAT, 'export files')
+  assert.equal(centralActiveLine(list), 'Thinking')
+  list = centralHeard(list, {
+    kind: 'start',
+    runId: 'run1',
+    origin: 'user',
+    workspaceId: 'w1',
+    label: '',
+    ask: 'a1',
+    central: true,
+    request: 'export files',
+  })
+  list = centralHeard(list, { kind: 'tool', runId: 'run1', name: 'run_shell', summary: 'run shell' })
+  assert.equal(centralActiveLine(list), 'run shell')
+  list = centralHeard(list, { kind: 'text', runId: 'run1', delta: 'Part 1 complete.\nMore details.' })
+  assert.equal(
+    centralActiveLine(list, (text) => text.split('\n')[0] ?? ''),
+    'Part 1 complete.',
+  )
+  list = centralHeard(list, { kind: 'done', runId: 'run1', text: 'Part 1 complete.' })
+  assert.equal(centralActiveLine(list), null)
 })

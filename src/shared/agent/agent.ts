@@ -21,6 +21,8 @@ export type AgentEvent =
       workspaceId: string
       label: string
       ask?: string
+      /** True for interactive Central runs, so every window tracks and locks Central until the run ends or is stopped. */
+      central?: true
       loop?: string
       on?: string
       request?: string
@@ -142,3 +144,6 @@ export function stepped(steps: string[], event: AgentEvent): string[] {
 
 /** The stopping message, which is not an error: the user asked. */
 export const STOPPED = 'Stopped.'
+
+/** Refusal when a new Central command arrives while Central is already executing a run. */
+export const CENTRAL_BUSY_ERROR = 'Central is still executing. Press Stop before sending a new command.'

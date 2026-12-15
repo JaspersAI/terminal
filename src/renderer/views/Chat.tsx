@@ -16,6 +16,7 @@ import { CENTRAL_CHAT } from '../../shared/agent/history'
 import { elementZoom } from '../../shared/grid/grid'
 import { AttachButton, useAttachments, useFileDrop } from '../components/composer/Attachments'
 import { useEarlier, useNoticeTimer } from '../components/composer/conversation'
+import { CENTRAL_RUNNING_PLACEHOLDER } from '../components/composer/live'
 import { OnboardingCard } from '../components/composer/OnboardingCard'
 import { pasteLinks } from '../components/composer/paste'
 import { QuestionField } from '../components/composer/QuestionField'
@@ -170,7 +171,7 @@ export function Chat({ panel }: ViewProps): ReactElement {
   }
 
   useEffect(() => {
-    if (!tabActive || secretRequest !== null || question !== null) return
+    if (!tabActive || busy || secretRequest !== null || question !== null) return
     const el = input.current
     if (!el || document.activeElement === el) return
     el.focus()
@@ -182,9 +183,9 @@ export function Chat({ panel }: ViewProps): ReactElement {
     <div
       ref={containerRef}
       id={tabActive ? 'docked-chat' : undefined}
-      onDragOver={drop.onDragOver}
-      onDragLeave={drop.onDragLeave}
-      onDrop={drop.onDrop}
+      onDragOver={busy ? undefined : drop.onDragOver}
+      onDragLeave={busy ? undefined : drop.onDragLeave}
+      onDrop={busy ? undefined : drop.onDrop}
       className="flex h-full flex-col"
     >
       <Transcript
@@ -218,6 +219,7 @@ export function Chat({ panel }: ViewProps): ReactElement {
           <div
             data-docked-composer-box
             onClick={(event) => {
+              if (busy) return
               if (event.target instanceof Element && event.target.closest('button, input')) return
               input.current?.focus()
             }}
@@ -256,7 +258,7 @@ export function Chat({ panel }: ViewProps): ReactElement {
                 spellCheck={false}
                 disabled={busy}
                 value={draft}
-                placeholder="command the terminal from here"
+                placeholder={working ? CENTRAL_RUNNING_PLACEHOLDER : 'command the terminal from here'}
                 aria-label="Command the terminal from here"
                 role="combobox"
                 aria-multiline="true"
@@ -265,31 +267,41 @@ export function Chat({ panel }: ViewProps): ReactElement {
                 aria-activedescendant={tabActive && menuOpen ? `slash-option-${active}` : undefined}
                 aria-autocomplete="list"
                 onKeyDown={onKeyDown}
-                onPaste={(event) => pasteLinks(event, attachments.attach)}
+                onPaste={(event) => {
+                  if (!busy) pasteLinks(event, attachments.attach)
+                }}
                 onChange={(event) => {
                   setDraft(event.target.value)
                   setMenuIndex(0)
                 }}
-                className="block min-w-0 flex-1 resize-none bg-transparent px-1 py-[2px] text-xs leading-[1.3333] outline-none disabled:opacity-50"
+                className="block min-w-0 flex-1 resize-none bg-transparent px-1 py-[2px] text-xs leading-[1.3333] outline-none disabled:cursor-not-allowed disabled:opacity-50"
               />
               {working && (
                 <button
                   type="button"
+                  id={tabActive ? 'docked-chat-stop' : undefined}
                   aria-label="Stop"
-                  title="Working — click to stop"
+                  title="Central is running — click to stop"
                   onClick={() => stop()}
-                  className="progress-square my-[2px] flex h-4 w-4 shrink-0 items-center justify-center p-[2px]"
+                  className="my-[2px] flex h-4 shrink-0 items-center gap-1 border border-border bg-background px-1.5 text-[10px] leading-none font-medium text-foreground transition-colors hover:bg-muted"
                 >
-                  <span aria-hidden className="relative z-10 h-2.5 w-2.5 bg-background" />
+                  <span
+                    aria-hidden
+                    className="progress-square flex h-2.5 w-2.5 shrink-0 items-center justify-center p-[1.5px]"
+                  >
+                    <span className="relative z-10 h-1.5 w-1.5 bg-background" />
+                  </span>
+                  <span>Stop</span>
                 </button>
               )}
               <button
                 type="button"
                 id={tabActive ? 'docked-chat-effort' : undefined}
+                disabled={working}
                 aria-label={`Thinking effort: ${effortOverride ?? 'auto'}`}
                 title={`Thinking effort: ${effortOverride ?? 'auto'} — click to cycle (Auto → Low → Med → High), or prefix /deep or /fast`}
                 onClick={cycleEffort}
-                className={`my-[2px] flex h-4 shrink-0 items-center justify-center px-1 text-[10px] leading-none transition-colors ${
+                className={`my-[2px] flex h-4 shrink-0 items-center justify-center px-1 text-[10px] leading-none transition-colors disabled:opacity-40 ${
                   effortOverride
                     ? 'border border-foreground text-foreground'
                     : 'text-muted-foreground hover:text-foreground'
@@ -310,11 +322,13 @@ export function Chat({ panel }: ViewProps): ReactElement {
                 title={
                   !hasVoice
                     ? 'Add a voice provider in Settings to talk'
-                    : phase === 'recording'
-                      ? 'Listening — press again to transcribe into command line'
-                      : 'Press to talk (press Enter to send)'
+                    : working
+                      ? 'Central is running — stop it before sending a new command'
+                      : phase === 'recording'
+                        ? 'Listening — press again to transcribe into command line'
+                        : 'Press to talk (press Enter to send)'
                 }
-                disabled={!hasVoice || phase === 'transcribing'}
+                disabled={!hasVoice || phase === 'transcribing' || working}
                 onClick={() => toggleVoice('command')}
                 className={`my-[2px] flex h-4 w-4 shrink-0 items-center justify-center transition-colors disabled:opacity-40 ${
                   phase === 'recording'
@@ -336,8 +350,10 @@ export function Chat({ panel }: ViewProps): ReactElement {
           <button
             type="button"
             id={tabActive ? 'docked-chat-clear' : undefined}
+            disabled={working}
+            title={working ? 'Stop the running process before clearing Central' : undefined}
             onClick={clear}
-            className="underline hover:text-foreground"
+            className="underline hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40 disabled:no-underline"
           >
             Clear
           </button>

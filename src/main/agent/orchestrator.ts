@@ -1,6 +1,6 @@
 import { ipcMain } from 'electron'
+import { CENTRAL_BUSY_ERROR } from '../../shared/agent/agent'
 import { askedIn, matchChoice } from '../../shared/agent/asking'
-import { shownQuestion } from '../../shared/agent/attachments'
 import { CENTRAL_CHAT } from '../../shared/agent/history'
 import {
   isRoutingEffort,
@@ -25,10 +25,11 @@ import { expandSlash } from '../skills/skills'
 import { agentLoop } from './agent'
 import { parseAttachment } from './attachments'
 import { callOff, loopHistory, handOver, roomSaid, runLoop, sendToLoop, setRoomDoneHook } from './loop'
-import { NEW_THREAD, turnText, userRequest, type Added } from './request'
+import { NEW_THREAD, userRequest } from './request'
 import { routerTools } from './router'
 import { findTool, orchestratorTools } from './tools'
 import type { Tool, ToolContext } from './tools/types'
+import { createCentralLock } from './utils/central-lock'
 import { inBackground } from './utils/lanes'
 import { orchestratorPrompt, stateNow, taskPreface } from './utils/prompt'
 import { begin, ended, running, stop, stopAsked } from './utils/runs'
@@ -46,25 +47,20 @@ import {
   threadReads,
 } from './utils/thread'
 import { waitForThreads } from './thread-file'
-import { createTurns } from './utils/turns'
 
 // The orchestrator's requests: who asks the agent loop (agent.ts), on which thread, and when. The user's
-// request continues its workspace's thread, one per workspace, so follow-up questions work and
-// switching workspaces switches threads; a change of language model goes on with it (`portable`), /new
-// starts it over, and its end is kept between sessions. A task's request starts a thread of its own and
-// keeps nothing, since its instructions have to stand alone; its reply joins its workspace's thread,
-// where the chat shows it and a follow-up can refer to it. A run acts on the workspace it started on.
-// A request that starts with /name carries that skill's instructions by the time the model reads it,
-// and a skill loaded once stays loaded for as long as its exchange is in the thread.
+// request continues Central's single thread across tabs, so follow-up questions work when switching tabs;
+// a change of language model goes on with it (`portable`), /new starts it over, and its end is kept
+// between sessions. A task's request starts a thread of its own and keeps nothing, since its
+// instructions have to stand alone; its reply joins Central's thread, where the chat shows it and a
+// follow-up can refer to it. A run acts on the workspace it started on. A request that starts with /name
+// carries that skill's instructions by the time the model reads it, and a skill loaded once stays loaded
+// for as long as its exchange is in the thread.
 //
-// The user's request never waits: it starts as it is sent, beside whatever else is running. Each works
-// on its own copy of the thread, taken as it starts, and what it added joins the thread when it ends
-// (shared/agent/fork.ts), so the thread is only ever changed in one step and no run writes under
-// another. Two requests in flight do not see each other's work until one has ended; the grid they do
-// see, since its state rides on every round. What is in the store is ahead of that: the thread as it
-// would stand were the run to end now, kept as each turn joins the run (`keepOpen` in utils/thread.ts),
-// so a run that fails or an app that closes leaves the conversation as far as it got. A task's run and
-// the welcome's are held to a few at a time (utils/lanes.ts).
+// Central executes at most one interactive user command at a time (`central-lock.ts`): while Central is
+// working, new commands are blocked across every tab and window until the run finishes or the user stops
+// it, so switching tabs and sending another command can never steer or skip in-flight Central work.
+// Background scheduled tasks run independently in their own lanes (`utils/lanes.ts`).
 //
 // A thread goes on with its last few exchanges, which is what the model works from. Everything said
 // is filed in the chat's log as it is said, and the chat shows that: the user reads the whole
@@ -72,7 +68,7 @@ import { createTurns } from './utils/turns'
 
 /** A window's own name for a request it sent. */
 const ASK_ID = /^[\w-]{1,64}$/
-const turns = createTurns()
+const central = createCentralLock()
 
 /** What the orchestrator may call: the tool families less what drives a view, and the tools that hold loops, which only it has. */
 function tools(context: ToolContext): Tool[] {
@@ -80,14 +76,26 @@ function tools(context: ToolContext): Tool[] {
 }
 
 /**
- * The user's request from the global box, on the workspace on screen when it is sent: its own chat,
+ * The user's request from Central, on the workspace on screen when it is sent: its own chat,
  * which goes on with its last few exchanges, and what the orchestrator is told and may call. It
  * routes: the work itself is a loop's, started or handed the request by the router's tools. One
- * the user addressed to a loop by name is not routed at all.
+ * the user addressed to a loop by name is not routed at all. While Central is already executing a
+ * command, new commands are refused until it finishes or is stopped (open Central questions remain
+ * answerable so the running process can continue).
  */
 function run(input: string, ask?: string, composerEffort?: RoutingEffort | null): Promise<string> {
   const state = getState()
   const workspaceId = state.currentWorkspaceId
+  // When Central has a question on screen (such as a confirmation prompt), a reply sent here answers
+  // it so the running process can continue rather than being blocked by the busy lock.
+  const open = askedIn(state.secretRequests) === null ? askedIn(state.questions) : null
+  if (open && (central.active() || !(expandSlash(input) === null && NEW_THREAD.test(input)))) {
+    answerQuestion(open.id, matchChoice(open.choices, input))
+    return Promise.resolve('')
+  }
+  if (central.active()) {
+    return Promise.reject(new Error(CENTRAL_BUSY_ERROR))
+  }
   // A message that starts with a room's @name is that room's: it goes straight to its agent
   // as the user's own words, with no routing call, and is filed in its chat, not this one.
   const allOpen = Object.entries(state.loops).flatMap(([tabId, one]) => one.list.map((loop) => ({ tabId, loop })))
@@ -119,8 +127,14 @@ function run(input: string, ask?: string, composerEffort?: RoutingEffort | null)
       ? { effort: directive.attachmentFloor }
       : undefined
   const effectiveInput = directive.cleanedInput
-  const request = (): Promise<string> =>
-    userRequest({
+  if (expandSlash(effectiveInput) === null && NEW_THREAD.test(effectiveInput)) {
+    const openQuestion = askedIn(getState().questions)
+    if (openQuestion) answerQuestion(openQuestion.id, '')
+  }
+  return central.run(ask, async (wasStopped) => {
+    await waitForThreads()
+    if (wasStopped()) return ''
+    return userRequest({
       workspaceId,
       chat: CENTRAL_CHAT,
       input: effectiveInput,
@@ -131,24 +145,8 @@ function run(input: string, ask?: string, composerEffort?: RoutingEffort | null)
       prompt: orchestratorPrompt(workspaceId, []),
       tools,
       state: () => stateNow(workspaceId),
-      added: () => turns.takeWaiting<Added>(CENTRAL_CHAT),
     })
-  // /new and /clear do not wait: they start the conversation over under whatever is still working.
-  if (expandSlash(effectiveInput) === null && NEW_THREAD.test(effectiveInput)) {
-    turns.clear(CENTRAL_CHAT)
-    const open = askedIn(getState().questions)
-    if (open) answerQuestion(open.id, '')
-    return request()
-  }
-  // When a question is already on screen in the global box, a request sent there answers it so the
-  // waiting run can carry on rather than waiting behind itself in `turns`.
-  const open = askedIn(state.secretRequests) === null ? askedIn(state.questions) : null
-  if (open) {
-    answerQuestion(open.id, matchChoice(open.choices, input))
-    return Promise.resolve('')
-  }
-  const says: Added = { text: turnText(effectiveInput), shown: shownQuestion(input), ask }
-  return turns.take(CENTRAL_CHAT, ask, request, '', says)
+  })
 }
 
 /** What a task's run is not offered, and a task's call may not name: a key nobody is there to paste, and tasks that make tasks. */
@@ -353,15 +351,17 @@ export function registerAgentIpc(): void {
     // Named by the name its window gave it: one still waiting its turn is called off, one that has
     // begun is stopped, and no other run is touched, whatever else is working.
     if (typeof ask === 'string' && ASK_ID.test(ask)) {
-      return turns.callOff(ask) || callOff(ask) || stopAsked(ask) || (id !== undefined && stop(id))
+      const marked = central.markStopped(ask)
+      return callOff(ask) || stopAsked(ask) || (id !== undefined && stop(id)) || marked
     }
-    return stop(id)
+    const stopped = stop(id)
+    return stopped || (id === undefined && central.markStopped())
   })
   ipcMain.handle('agent:parse-file', (_event, name: unknown, bytes: unknown) =>
     parseAttachment(name, bytes, { recordRun }),
   )
   ipcMain.handle('agent:clear', () => {
-    turns.clear(CENTRAL_CHAT)
+    if (central.active()) throw new Error(CENTRAL_BUSY_ERROR)
     const open = askedIn(getState().questions)
     if (open) answerQuestion(open.id, '')
     update((state) => (state.welcome === null ? state : { ...state, workspaceOnboarded: true, welcome: null }))

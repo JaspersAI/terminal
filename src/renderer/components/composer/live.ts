@@ -12,6 +12,7 @@
 import { addStep, plain, stepped, THINKING, thought, type AgentEvent } from '../../../shared/agent/agent.ts'
 import { shownQuestion } from '../../../shared/agent/attachments.ts'
 import type { Citation } from '../../../shared/agent/citations'
+import { CENTRAL_CHAT } from '../../../shared/agent/history.ts'
 
 export interface LiveExchange {
   /** This window's own name for the request, given as it is sent. */
@@ -244,6 +245,129 @@ export function trailOf(
     summary: folded.length > 0 ? `${folded.length} step${folded.length === 1 ? '' : 's'}` : null,
     active,
   }
+}
+
+/** Placeholder shown in Central's command inputs while a Central run is executing. */
+export const CENTRAL_RUNNING_PLACEHOLDER = 'Central is running — press Stop to cancel'
+
+/** A Central run already in flight reported by `agent:running`. */
+export interface CentralRunning {
+  runId: string
+  ask?: string
+  central?: true
+  request?: string
+}
+
+/**
+ * Updates Central's live list from any `AgentEvent`, including interactive Central runs started in
+ * another window and terminal lifecycle events (`done`, `failed`, `stopped`).
+ */
+export function centralHeard(list: LiveExchange[], event: AgentEvent, at = Date.now()): LiveExchange[] {
+  if (event.kind === 'start') {
+    if (event.central !== true) return list
+    if (list.some((one) => one.runId === event.runId)) return list
+    if (event.ask !== undefined && list.some((one) => one.ask === event.ask)) {
+      return change(
+        list,
+        (one) => one.ask === event.ask,
+        (one) => ({ ...one, runId: event.runId }),
+      )
+    }
+    return [
+      ...list,
+      {
+        ask: event.ask ?? event.runId,
+        runId: event.runId,
+        workspaceId: CENTRAL_CHAT,
+        question: shownQuestion(event.request ?? ''),
+        answer: null,
+        citations: [],
+        steps: [],
+        thinking: null,
+        working: true,
+        at: null,
+        error: null,
+        handed: false,
+        hidden: false,
+      },
+    ]
+  }
+  if (event.kind === 'done' || event.kind === 'failed' || event.kind === 'stopped') {
+    const row = list.find((one) => one.runId === event.runId)
+    if (!row) return list
+    if (event.kind === 'done') return answered(list, row.ask, event.text, at)
+    if (event.kind === 'failed') return failed(list, row.ask, event.message, at)
+    return answered(list, row.ask, '', at)
+  }
+  return heard(list, event)
+}
+
+/**
+ * Seeds Central's live list with any interactive Central run already in flight when a window opens
+ * or reloads, skipping runs already observed ending.
+ */
+export function centralSeeded(
+  list: LiveExchange[],
+  runs: readonly CentralRunning[],
+  endedRuns: ReadonlySet<string> = new Set(),
+): LiveExchange[] {
+  let next = list
+  for (const run of runs) {
+    if (run.central !== true || endedRuns.has(run.runId)) continue
+    if (next.some((one) => one.runId === run.runId || (run.ask !== undefined && one.ask === run.ask))) continue
+    next = [
+      ...next,
+      {
+        ask: run.ask ?? run.runId,
+        runId: run.runId,
+        workspaceId: CENTRAL_CHAT,
+        question: shownQuestion(run.request ?? ''),
+        answer: null,
+        citations: [],
+        steps: [],
+        thinking: null,
+        working: true,
+        at: null,
+        error: null,
+        handed: false,
+        hidden: false,
+      },
+    ]
+  }
+  return next
+}
+
+/**
+ * Settles a Central request sent by this window if its lifecycle event has not already settled it
+ * (for example `/new`, `@room_N`, or a failure before a run began).
+ */
+export function centralSettled(
+  list: LiveExchange[],
+  ask: string,
+  reply: string,
+  error: string | null,
+  at = Date.now(),
+): LiveExchange[] {
+  const row = list.find((one) => one.ask === ask)
+  if (!row || !row.working) return list
+  return error === null ? answered(list, ask, reply, at) : failed(list, ask, error, at)
+}
+
+/**
+ * Single-line status shown in Central's collapsed command bar while a run is executing, or null
+ * when Central is idle.
+ */
+export function centralActiveLine(
+  list: readonly LiveExchange[],
+  firstLine: (text: string) => string = (text) => text.trim(),
+): string | null {
+  const active = [...list].reverse().find((one) => one.working)
+  if (!active) return null
+  if (active.answer) {
+    const line = firstLine(active.answer)
+    if (line) return line
+  }
+  return trailOf(active.steps, active.thinking, true, active.error).active?.text ?? THINKING
 }
 
 /** An exchange with what a run's event left of its reply, its steps, and its thinking, or the exchange itself when that is what it had. */

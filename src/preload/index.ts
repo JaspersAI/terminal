@@ -70,6 +70,7 @@ const api = {
         runId: string
         origin: AgentOrigin
         ask?: string
+        central?: true
         workspaceId?: string
         loop?: string
         on?: string
