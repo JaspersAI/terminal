@@ -49,6 +49,8 @@ test('a setting that is missing or malformed comes back off and inside its limit
   assert.equal(readProMode({ approval: 'Session' }).approval, 'always')
   assert.equal(readProMode({ allowReadOnly: 'sure' }).allowReadOnly, false)
   assert.equal(readProMode({ allowReadOnly: true }).allowReadOnly, true)
+  assert.equal(readProMode({ localBrowserApi: 'yes' }).localBrowserApi, false)
+  assert.equal(readProMode({ localBrowserApi: true }).localBrowserApi, true)
 })
 
 test('only the two allowances allow, and one of them only while the setting offers it', () => {

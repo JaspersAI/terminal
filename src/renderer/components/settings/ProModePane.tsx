@@ -145,6 +145,28 @@ export function ProModePane(): ReactElement {
           </button>
         </Row>
         <Row
+          label="Local browser API"
+          hint="Starts a token-authenticated 127.0.0.1 control endpoint for the built-in browser session and saves downloads to ~/Jaspers/shell/downloads. Local tools read the port and bearer token from ~/Jaspers/.local-browser-api.json."
+        >
+          <div className="flex">
+            {[false, true].map((on) => (
+              <button
+                key={String(on)}
+                type="button"
+                aria-pressed={proMode.localBrowserApi === on}
+                onClick={() => change({ localBrowserApi: on })}
+                className={`-ml-px border border-border px-3 py-1 text-sm first:ml-0 ${
+                  proMode.localBrowserApi === on
+                    ? 'relative z-10 border-primary bg-primary text-primary-foreground'
+                    : 'hover:bg-muted'
+                }`}
+              >
+                {on ? 'On' : 'Off'}
+              </button>
+            ))}
+          </div>
+        </Row>
+        <Row
           label="Stop a command after"
           htmlFor="pro-mode-timeout"
           hint={`Seconds, and the most a command may ever run: the assistant can ask for longer than usual for a download or a long pass, never for longer than this. ${TIMEOUT_DEFAULT} by default.`}

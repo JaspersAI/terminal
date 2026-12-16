@@ -23,6 +23,8 @@ export interface ProMode {
   /** How much of a command's output the assistant is given. What is over it is cut, and said to be cut. */
   outputMax: number
   approval: ApprovalMode
+  /** Whether the token-authenticated 127.0.0.1 local browser control API is listening. Off by default. */
+  localBrowserApi: boolean
 }
 
 /** Long enough for a download or a pass over a file; a script that wants more asks for it, up to the setting. */
@@ -43,6 +45,7 @@ export const PRO_MODE_OFF: ProMode = {
   timeoutSeconds: TIMEOUT_DEFAULT,
   outputMax: OUTPUT_DEFAULT,
   approval: 'always',
+  localBrowserApi: false,
 }
 
 /**
@@ -58,6 +61,7 @@ export function readProMode(raw: unknown): ProMode {
     timeoutSeconds: clamp(value['timeoutSeconds'], TIMEOUT_MIN, TIMEOUT_MAX, TIMEOUT_DEFAULT),
     outputMax: clamp(value['outputMax'], OUTPUT_MIN, OUTPUT_MAX, OUTPUT_DEFAULT),
     approval: value['approval'] === 'once' || value['approval'] === 'session' ? value['approval'] : 'always',
+    localBrowserApi: value['localBrowserApi'] === true,
   }
 }
 
