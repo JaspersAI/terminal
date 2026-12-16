@@ -11,13 +11,15 @@ import { StatusLine } from './InstallPrompt'
 import { PluginMark } from './PluginMark'
 import { useInstall, type Install } from './use-install'
 import { BUTTON, FIELD, PRIMARY, Row } from './Row'
-import { Entry, ListHeading, PinnedEntry, PlusIcon, Split } from './Split'
-import { pluginLine, shownEntry } from './summary'
+import { Entry, ListHeading, PlusIcon, Split } from './Split'
+import { pluginLine, pluginUpdatesLine, shownEntry } from './summary'
 
 type ShownConnection = ConnectionInfo | ConnectionSummary
 
 /** The entry above the plugins. A plugin's id is a folder name, which never starts with +. */
 const ADD = '+add'
+/** The entry above the plugins for automatic updates and waiting plugin updates. */
+const UPDATES = '+updates'
 /** The entry under the plugins for what the user published to Jaspers Hub. */
 const HUB_ITEMS = '+hub'
 
@@ -45,7 +47,9 @@ export function PluginList({ plugins, connections, installs = false }: ListProps
   const installer = useInstall()
   // Settings lists what the user published to Hub, which needs the sign-in to read.
   const hubItems = useAppState((s) => installs && s.jaspers.signedIn)
+  const autoUpdate = useAppState((s) => s.pluginAutoUpdate)
   const list = Object.values(plugins).sort((a, b) => a.id.localeCompare(b.id))
+  const waiting = list.filter((plugin) => Boolean(plugin.install?.available))
   if (!installs && list.length === 0) {
     return (
       <p className="p-4 text-sm text-muted-foreground">
@@ -57,7 +61,7 @@ export function PluginList({ plugins, connections, installs = false }: ListProps
   const connectionsOf = (plugin: PluginInfo): ShownConnection[] =>
     plugin.connections.flatMap((id) => (connections[id] ? [connections[id]!] : []))
   const shown = shownEntry(open, [
-    ...(installs ? [ADD] : []),
+    ...(installs ? [ADD, UPDATES] : []),
     ...list.map((plugin) => plugin.id),
     ...(hubItems ? [HUB_ITEMS] : []),
   ])
@@ -73,9 +77,35 @@ export function PluginList({ plugins, connections, installs = false }: ListProps
         list={
           <>
             {installs && (
-              <PinnedEntry id={ADD} selected={shown.id === ADD} onSelect={() => setOpen(ADD)} icon={<PlusIcon />}>
-                Add a plugin
-              </PinnedEntry>
+              <ul className="mb-2 border-b border-border pb-2">
+                <Entry
+                  id={ADD}
+                  selected={shown.id === ADD}
+                  onSelect={() => setOpen(ADD)}
+                  title={
+                    <span className="flex items-center gap-2">
+                      <span className="shrink-0 text-muted-foreground">
+                        <PlusIcon />
+                      </span>
+                      Add a plugin
+                    </span>
+                  }
+                />
+                <Entry
+                  id={UPDATES}
+                  selected={shown.id === UPDATES}
+                  onSelect={() => setOpen(UPDATES)}
+                  title={
+                    <span className="flex items-center gap-2">
+                      <span className="shrink-0 text-muted-foreground">
+                        <UpdateIcon />
+                      </span>
+                      Updates
+                    </span>
+                  }
+                  line={pluginUpdatesLine(autoUpdate, waiting.length)}
+                />
+              </ul>
             )}
             {list.length === 0 ? (
               <p className="px-4 py-2 text-sm text-muted-foreground">No plugins yet.</p>
@@ -120,6 +150,8 @@ export function PluginList({ plugins, connections, installs = false }: ListProps
         detail={
           current ? (
             <PluginSection plugin={current} connections={connectionsOf(current)} installer={installer} />
+          ) : shown.id === UPDATES ? (
+            <PluginUpdatesSection waiting={waiting} installer={installer} />
           ) : shown.id === HUB_ITEMS ? (
             <HubItems />
           ) : (
@@ -572,5 +604,130 @@ function SecretRow({ plugin, secret, onFail }: SecretProps): ReactElement {
         </form>
       </div>
     </Row>
+  )
+}
+
+function PluginUpdatesSection({ waiting, installer }: { waiting: PluginInfo[]; installer: Install }): ReactElement {
+  const autoUpdate = useAppState((s) => s.pluginAutoUpdate)
+  const [checking, setChecking] = useState(false)
+  const [checked, setChecked] = useState(false)
+  const [failed, setFailed] = useState<string | null>(null)
+
+  function setAuto(enabled: boolean): void {
+    setFailed(null)
+    dispatch({ type: 'plugins.setAutoUpdate', enabled }).catch((err: unknown) => setFailed(errorMessage(err)))
+  }
+
+  function checkNow(): void {
+    if (checking) return
+    setFailed(null)
+    setChecking(true)
+    dispatch({ type: 'plugins.checkUpdates' })
+      .then(() => setChecked(true))
+      .catch((err: unknown) => setFailed(errorMessage(err)))
+      .finally(() => setChecking(false))
+  }
+
+  const checkHint = checking
+    ? 'Checking installed plugins…'
+    : checked
+      ? waiting.length === 0
+        ? 'All plugins are up to date.'
+        : `${waiting.length} ${waiting.length === 1 ? 'update' : 'updates'} waiting below.`
+      : 'Check installed Hub and GitHub plugins now.'
+
+  return (
+    <section aria-labelledby="plugin-updates-title">
+      <div className="pr-8">
+        <h3 id="plugin-updates-title" className="text-base font-semibold">
+          Plugin updates
+        </h3>
+        <p className="mt-1 text-sm text-muted-foreground">
+          Checks after launch and every few hours. Official, reviewed Jaspers Hub plugins update automatically when no
+          jobs or requests are running; third-party and GitHub plugins always ask first.
+        </p>
+      </div>
+      {failed && <p className="mt-3 text-sm break-words text-destructive">{failed}</p>}
+
+      <div className="mt-4 border-t border-border">
+        <Row
+          label="Automatic updates"
+          hint={
+            autoUpdate
+              ? 'On: official, reviewed plugins from Jaspers Hub update automatically when no jobs or requests are running.'
+              : 'Off: updates are checked in the background and wait here until you install them.'
+          }
+        >
+          <div className="flex justify-end">
+            {[false, true].map((on) => (
+              <button
+                key={String(on)}
+                type="button"
+                aria-pressed={autoUpdate === on}
+                onClick={() => setAuto(on)}
+                className={`-ml-px border border-border px-3 py-1 text-sm first:ml-0 ${
+                  autoUpdate === on
+                    ? 'relative z-10 border-primary bg-primary text-primary-foreground'
+                    : 'hover:bg-muted'
+                }`}
+              >
+                {on ? 'On' : 'Off'}
+              </button>
+            ))}
+          </div>
+        </Row>
+
+        <Row label="Check for updates" hint={checkHint}>
+          <div className="flex justify-end">
+            <button type="button" disabled={checking} onClick={checkNow} className={BUTTON}>
+              {checking ? 'Checking…' : 'Check for updates'}
+            </button>
+          </div>
+        </Row>
+      </div>
+
+      {waiting.length > 0 && (
+        <div className="mt-6">
+          <h4 className="text-xs text-muted-foreground">Available updates</h4>
+          <ul className="mt-2 border-t border-border">
+            {waiting.map((plugin) => {
+              const install = plugin.install
+              if (!install?.available) return null
+              const title = pluginTitle(plugin.id)
+              return (
+                <li key={plugin.id} className="border-b border-border py-2.5">
+                  <div className="flex items-center gap-3">
+                    <PluginMark id={plugin.id} title={title} plugin={plugin} size="sm" />
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-sm font-medium">{title}</p>
+                      <p className="truncate text-xs text-muted-foreground">
+                        {install.version} → {install.available} · {install.source}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={installer.busy}
+                      onClick={() => installer.start({ kind: 'update', id: plugin.id })}
+                      className={PRIMARY}
+                    >
+                      Update to {install.available}
+                    </button>
+                  </div>
+                  <StatusLine line={installer.lineFor === plugin.id ? installer.line : null} />
+                </li>
+              )
+            })}
+          </ul>
+        </div>
+      )}
+    </section>
+  )
+}
+
+function UpdateIcon(): ReactElement {
+  return (
+    <svg viewBox="0 0 16 16" fill="none" aria-hidden className="h-4 w-4 stroke-current stroke-[1.25]">
+      <path d="M13 6.5A5 5 0 0 0 3.6 5M3 9.5A5 5 0 0 0 12.4 11M3.5 2.5V5H6M12.5 13.5V11H10" />
+    </svg>
   )
 }

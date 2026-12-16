@@ -148,6 +148,7 @@ function tree(
     skills,
     disabledSkills: [],
     installing: null,
+    pluginAutoUpdate: true,
     notices: [],
     unread: 0,
     memories: [],

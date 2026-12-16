@@ -123,6 +123,7 @@ function makeState(options: { grid: Grid; loop: Loop; collab: CollabState; works
     connections: {},
     plugins: {},
     installing: null,
+    pluginAutoUpdate: true,
     skills: {},
     disabledSkills: [],
     secretRequests: [],

@@ -7,7 +7,7 @@ import { replicaAt, replicaQuery, replicaSource, replicaWatch, startCollab } fro
 import { registerAgentIpc, runTask, runTaskCall, said, taskSaid } from './agent/orchestrator'
 import { registerWelcomeIpc } from './agent/welcome'
 import { closeAll, followSignIn, onMissingSecret, suspendRetries, wakeRetries } from './plugins/mcp'
-import { registerInstallIpc } from './plugins/install'
+import { registerInstallIpc, startPluginUpdates } from './plugins/install'
 import { registerHubIpc } from './hub/hub-ipc'
 import { registerSkillEditorIpc } from './skills/skill-editor'
 import { registerSkillInstallIpc } from './skills/skill-install'
@@ -127,7 +127,10 @@ app.whenReady().then(async () => {
   // Before the plugins, since a stdio connection's command is looked up on PATH when it connects,
   // and an app opened from Finder has launchd's PATH rather than the user's.
   deferPluginStartup()
-  void adoptShellPath().finally(() => startPlugins())
+  void adoptShellPath().finally(() => {
+    startPlugins()
+    startPluginUpdates()
+  })
   const wakeAll = (): void => {
     wakeEye()
     wakeJaspers()

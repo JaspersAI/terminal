@@ -116,7 +116,7 @@ import {
   setGridSize,
 } from './grid/grid'
 import { defaultRoomSize, openWindow, surplusNote, useAllScreens, useOneScreen, windowOf } from './grid/windows'
-import { installDefaultsForSignUp, removeInstalled } from './plugins/install'
+import { checkInstalledPluginUpdates, installDefaultsForSignUp, removeInstalled } from './plugins/install'
 import { connect } from './plugins/mcp'
 import { dismissNotice } from './app/notices'
 import { authorize } from './plugins/oauth'
@@ -338,6 +338,8 @@ const HANDLERS: Record<Action['type'], Handler> = {
     ),
   'plugin.clearSecret': (raw) => clearPluginSecret(asString(raw.plugin), asString(raw.key)),
   'plugin.remove': (raw) => removeInstalled(asString(raw.id)),
+  'plugins.setAutoUpdate': (raw) => setPluginAutoUpdate(asBoolean(raw.enabled)),
+  'plugins.checkUpdates': () => checkInstalledPluginUpdates({ manual: true }),
   'sourceApproval.remove': (raw) => removeSourceApproval(asString(raw.id)),
   'proMode.set': (raw) => setProMode(raw['proMode']),
   'eye.set': (raw) => setEye(raw['eye']),
@@ -719,6 +721,13 @@ export function askUserFor(
 /** Marks notifications read; no ids means all of them. The badge follows from what the store says. */
 function readInbox(ids: number[]): Promise<void> {
   return markRead(ids).then(setUnread)
+}
+
+function setPluginAutoUpdate(enabled: boolean): void {
+  const was = getState().pluginAutoUpdate
+  if (was === enabled) return
+  update((state) => (state.pluginAutoUpdate === enabled ? state : { ...state, pluginAutoUpdate: enabled }))
+  if (enabled) void checkInstalledPluginUpdates({ force: true }).catch(() => undefined)
 }
 
 /** The day's cap on work that runs on its own. Checked here, since the renderer only suggests it. */

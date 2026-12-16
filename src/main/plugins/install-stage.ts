@@ -37,9 +37,9 @@ import { readInstallRecord, writeInstallRecord } from './install-record.ts'
 // An install on its way from a source to the user's plugins. Staging fetches the archive into a
 // folder of its own, outside the plugins folder, unpacks it with every entry checked, and reads its
 // package.json; committing writes the record of where it came from and moves it into place, where
-// the watcher builds it like any other. Nothing of the plugin is built or run before that. install.ts
-// holds a stage under a token while the prompt asks; what a Jaspers sign-up comes with
-// (default-install.ts) is committed without asking. No Electron here, so a test runs it against a Hub of its own.
+// the watcher builds it like any other. Interactive installs wait on the user's confirmation
+// (install.ts); default-install.ts and official Hub auto-updates (plugin-updates.ts) commit once
+// Hub's official/reviewed checks and staging verification pass. No Electron here, so a test runs it against a Hub of its own.
 
 const API_TIMEOUT_MS = 30_000
 const MANIFEST_MAX_BYTES = 1024 * 1024
@@ -101,6 +101,14 @@ export function stageFile(file: string): Promise<Staged> {
 /** Stages an item on Hub, waiting if another install is currently being checked. */
 export function stageFromHub(handle: string, name: string): Promise<Staged> {
   return withQueuedInstallLock(() => stageSource({ kind: 'hub', handle, name }))
+}
+
+/**
+ * Stages an update for an installed Hub plugin into its own isolated staging folder without
+ * acquiring the interactive install lock, so background downloads never block user installs.
+ */
+export function stageHubUpdate(handle: string, name: string, installed: Installed): Promise<Staged | null> {
+  return stageSource({ kind: 'hub', handle, name }, installed)
 }
 
 /**

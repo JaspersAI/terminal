@@ -321,6 +321,7 @@ function failed(
       if (state.updates.supported && (state.updates.status === 'idle' || state.updates.status === 'failed')) {
         void checkForUpdates().catch(() => undefined)
       }
+      if (checkPluginUpdatesOnRequired) void checkPluginUpdatesOnRequired().catch(() => undefined)
     }
     return
   }
@@ -572,6 +573,13 @@ let refreshSecrets: ((plugin: string) => Promise<void>) | null = null
  */
 export function onSecretRefresh(refresh: (plugin: string) => Promise<void>): void {
   refreshSecrets = refresh
+}
+
+/** Checks installed plugins for updates when a connection hits a retired endpoint. Set by install.ts at startup. */
+let checkPluginUpdatesOnRequired: (() => Promise<void>) | null = null
+
+export function onUpdateRequired(check: () => Promise<void>): void {
+  checkPluginUpdatesOnRequired = check
 }
 
 /**
