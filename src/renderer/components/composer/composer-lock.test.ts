@@ -106,6 +106,7 @@ function baseState(currentWorkspaceId: string): AppState {
     sources: {},
     plugins: {},
     installing: null,
+    pluginAutoUpdate: true,
     connections: {},
     secretRequests: [],
     questions: [],

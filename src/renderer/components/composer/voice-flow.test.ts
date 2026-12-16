@@ -101,6 +101,7 @@ function baseState(overrides: Partial<AppState> = {}): AppState {
     sources: {},
     plugins: {},
     installing: null,
+    pluginAutoUpdate: true,
     connections: {},
     secretRequests: [],
     questions: [],

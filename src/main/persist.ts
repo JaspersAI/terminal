@@ -79,6 +79,8 @@ interface StateFile {
   sourceApprovals?: SourceApproval[]
   /** Skills the user turned off, by id. Files from before skills have none. */
   disabledSkills: string[]
+  /** Whether official, Hub-reviewed plugins update automatically in the background. Defaults to true. */
+  pluginAutoUpdate?: boolean
   /** What the app may spend on work that runs on its own. Files from before budgets have none. */
   budgets?: Budgets
   /** How the app looks. Files from before themes have none, and follow the system. */
@@ -124,6 +126,7 @@ const EMPTY: StateFile = {
   oauth: {},
   jaspers: SIGNED_OUT,
   disabledSkills: [],
+  pluginAutoUpdate: true,
   budgets: { dailyTokens: DAILY_TOKENS_DEFAULT },
   theme: 'system',
   proMode: PRO_MODE_OFF,
@@ -246,6 +249,7 @@ export function load(): MainState {
     plugins: {},
     // An install with no prompt ends with the session that started it.
     installing: null,
+    pluginAutoUpdate: state.pluginAutoUpdate !== false,
     // The skill scan fills this in, from the folders it finds.
     skills: {},
     disabledSkills: checkIds(state.disabledSkills),
@@ -434,6 +438,7 @@ export function save(next: MainState, prev: MainState): void {
     next.allowedApps !== prev.allowedApps ||
     next.sourceApprovals !== prev.sourceApprovals ||
     next.disabledSkills !== prev.disabledSkills ||
+    next.pluginAutoUpdate !== prev.pluginAutoUpdate ||
     next.budgets !== prev.budgets ||
     next.theme !== prev.theme ||
     next.proMode !== prev.proMode ||
@@ -487,6 +492,7 @@ export function flush(): void {
       allowedApps: latest.allowedApps,
       sourceApprovals: latest.sourceApprovals,
       disabledSkills: latest.disabledSkills,
+      pluginAutoUpdate: latest.pluginAutoUpdate,
       budgets: latest.budgets,
       theme: latest.theme,
       proMode: latest.proMode,

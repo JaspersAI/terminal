@@ -103,6 +103,11 @@ export function stageFromHub(handle: string, name: string): Promise<Staged> {
   return withQueuedInstallLock(() => stageSource({ kind: 'hub', handle, name }))
 }
 
+/** Stages an update for an installed Hub plugin, waiting if another install is currently being checked. */
+export function stageHubUpdate(handle: string, name: string, installed: Installed): Promise<Staged | null> {
+  return withQueuedInstallLock(() => stageSource({ kind: 'hub', handle, name }, installed))
+}
+
 /**
  * Writes the record of where a staged install came from and moves it into the user's plugins, in
  * place of an installed plugin of its id. A folder of the user's own is never replaced. The stage

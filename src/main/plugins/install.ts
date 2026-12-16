@@ -10,10 +10,29 @@ import { withInstallLock } from './archive-fetch'
 import { addNotice } from '../app/notices'
 import { homePluginsRoot, installRoot } from '../home'
 import { hubItem } from '../hub/hub'
+import { bundlePlugin } from './bundle'
 import { installDefaults } from './default-install'
 import { readInstallRecord } from './install-record'
-import { commitStaged, discardStaged, stageFile, stageFromHub, stageSource, type Staged } from './install-stage'
+import {
+  commitStaged,
+  discardStaged,
+  latestReleaseTag,
+  stageFile,
+  stageFromHub,
+  stageHubUpdate,
+  stageSource,
+  type Staged,
+} from './install-stage'
 import { readBuildRecordFile } from './build-record'
+import { onUpdateRequired } from './mcp'
+import { evaluatePlugin } from './plugin-eval'
+import { isHostBusy } from './plugin-host'
+import {
+  checkPluginUpdates,
+  createPluginUpdateState,
+  type PluginUpdateDeps,
+  type PluginUpdateOptions,
+} from './plugin-updates'
 import { bundlePath, rebuildPlugin } from './plugins'
 import { getState, update } from '../state'
 
@@ -32,6 +51,11 @@ interface Held {
 }
 
 let held: Held | null = null
+
+/** Whether the user currently has a trust prompt open for this plugin. */
+export function isInstallPending(id: string): boolean {
+  return held?.staged.manifest.id === id
+}
 
 /** Clears staging left by earlier sessions and registers plugin prepare, confirm, and cancel IPC handlers. */
 export function registerInstallIpc(): void {
@@ -168,4 +192,106 @@ async function chooseFile(win: BrowserWindow | null): Promise<string | null> {
 function asToken(raw: unknown): string {
   if (typeof raw !== 'string' || !/^[0-9a-f]{32}$/.test(raw)) throw new Error('Malformed install token.')
   return raw
+}
+
+const FIRST_UPDATE_CHECK_MS = 10_000
+const UPDATE_CHECK_EVERY_MS = 4 * 60 * 60 * 1000
+const BUSY_UPDATE_RETRY_MS = 5 * 60_000
+
+let checkingUpdates: Promise<void> | null = null
+let busyUpdateRetry: NodeJS.Timeout | null = null
+let updatesStarted = false
+const pluginUpdateState = createPluginUpdateState()
+
+const updateDeps: PluginUpdateDeps = {
+  installed: () =>
+    Object.values(getState().plugins).flatMap((plugin) => {
+      if (plugin.origin !== 'installed') return []
+      const record = readInstallRecord(plugin.dir)
+      return record ? [{ id: plugin.id, version: record.version, sha256: record.sha256, source: record.source }] : []
+    }),
+  autoUpdateEnabled: () => getState().pluginAutoUpdate,
+  hubItem: async (handle, name) => {
+    const item = await hubItem(handle, name)
+    if (!item?.shown) return null
+    return {
+      version: item.shown.version,
+      official: item.official,
+      reviewed: item.shown.state === 'approved',
+    }
+  },
+  githubVersion: latestReleaseTag,
+  isBusy: (id) => {
+    const plugin = getState().plugins[id]
+    return isHostBusy(id) || isInstallPending(id) || plugin?.status === 'building' || (plugin?.jobs.length ?? 0) > 0
+  },
+  isUnchanged: (entry) => {
+    const plugin = getState().plugins[entry.id]
+    if (!plugin || plugin.origin !== 'installed') return false
+    const record = readInstallRecord(plugin.dir)
+    if (!record || record.version !== entry.version || record.sha256 !== entry.sha256) return false
+    return describeSource(record.source) === describeSource(entry.source)
+  },
+  stageHubUpdate,
+  verifyStaged: async (staged) => {
+    const code = await bundlePlugin(staged.root, path.join(staged.dir, 'check.bundle.js'))
+    evaluatePlugin(code, staged.manifest.id)
+  },
+  commit: async (staged) => {
+    await commitStaged(staged)
+    rebuildPlugin(staged.manifest.id)
+  },
+  discard: discardStaged,
+  setAvailable: (id, installedVersion, available) => {
+    update((state) => {
+      const plugin = state.plugins[id]
+      if (!plugin?.install || plugin.install.version !== installedVersion) return state
+      if ((plugin.install.available ?? null) === available) return state
+      return {
+        ...state,
+        plugins: {
+          ...state.plugins,
+          [id]: { ...plugin, install: { ...plugin.install, available } },
+        },
+      }
+    })
+  },
+  notice: (text) => addNotice('plugins', text),
+  log: (message) => console.log(message),
+  warn: (message) => console.warn(message),
+}
+
+/** Checks installed plugins for updates now, auto-updating eligible official Hub plugins when enabled. */
+export async function checkInstalledPluginUpdates(options: PluginUpdateOptions = {}): Promise<void> {
+  if (busyUpdateRetry) {
+    clearTimeout(busyUpdateRetry)
+    busyUpdateRetry = null
+  }
+  if (checkingUpdates) {
+    await checkingUpdates
+    if (!options.manual) return
+  }
+  const run = checkPluginUpdates(updateDeps, pluginUpdateState, options)
+    .then((result) => {
+      if (result.deferred.length > 0 && busyUpdateRetry === null) {
+        busyUpdateRetry = setTimeout(() => {
+          busyUpdateRetry = null
+          void checkInstalledPluginUpdates()
+        }, BUSY_UPDATE_RETRY_MS)
+      }
+    })
+    .finally(() => {
+      if (checkingUpdates === run) checkingUpdates = null
+    })
+  checkingUpdates = run
+  return run
+}
+
+/** Starts periodic background checks and wires retired-endpoint triggers to check plugin updates. */
+export function startPluginUpdates(): void {
+  if (updatesStarted) return
+  updatesStarted = true
+  onUpdateRequired(() => checkInstalledPluginUpdates())
+  setTimeout(() => void checkInstalledPluginUpdates(), FIRST_UPDATE_CHECK_MS)
+  setInterval(() => void checkInstalledPluginUpdates(), UPDATE_CHECK_EVERY_MS)
 }

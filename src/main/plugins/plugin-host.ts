@@ -132,6 +132,12 @@ function awakeTimeout(durationMs: number): { signal: AbortSignal; dispose: () =>
   })
 }
 
+/** Whether a plugin's host currently has source runs or background jobs in flight. */
+export function isHostBusy(id: string): boolean {
+  const host = hosts.get(id)
+  return Boolean(host && (host.running > 0 || host.jobs > 0))
+}
+
 /** A build landed: its host replaces whatever host the plugin had, now or on the first run that needs one. */
 export async function startHost(id: string, input: HostBuild): Promise<void> {
   cancelRestart(id)

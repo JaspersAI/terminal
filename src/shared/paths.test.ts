@@ -92,6 +92,7 @@ function fixture(): AppState {
     skills: { dcf: skill('dcf') },
     disabledSkills: ['dcf'],
     installing: null,
+    pluginAutoUpdate: true,
     notices: [],
     unread: 0,
     memories: [],

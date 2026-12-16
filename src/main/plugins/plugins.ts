@@ -18,14 +18,10 @@ import type { PluginInfo } from '../../shared/state'
 import { registerConnections, secretValues, unregisterConnections } from './connections'
 import { registerPluginSecretOAuth, unregisterPluginSecretOAuth } from './secret-oauth-service'
 import { useUnpackedEsbuild } from './esbuild-path'
-import { addNotice } from '../app/notices'
 import { homePluginsRoot, pluginRoots } from '../home'
-import { hubItem } from '../hub/hub'
 import { readInstallRecord } from './install-record'
-import { latestReleaseTag } from './install-stage'
 import { fetchAndCachePluginIcon, inspectPluginIconSync } from './plugin-icon'
 import { setPluginInfo } from './plugin-info'
-import { checkPluginUpdates, type PluginUpdateDeps } from './plugin-updates'
 import { isNewerVersion } from '../../shared/plugins/semver'
 import { registerPlugin, unregisterPlugin, type ViewDef } from './registry'
 import { hasShellApproval } from './shell-approval'
@@ -43,8 +39,6 @@ import { getState, update } from '../state'
 
 /** An editor's save lands as several events; wait for them to stop before rebuilding. */
 const WATCH_DELAY_MS = 200
-const FIRST_UPDATE_CHECK_MS = 10_000
-const UPDATE_CHECK_EVERY_MS = 4 * 60 * 60 * 1000
 
 const watchers: fs.FSWatcher[] = []
 const timers = new Map<string, NodeJS.Timeout>()
@@ -59,8 +53,6 @@ let releaseStartup: (() => void) | null = null
 const lastBuilt = new Map<string, { dir: string; code: string; bundle: string; stamp: string; shell: boolean }>()
 /** Active background favicon fetches keyed by plugin id so concurrent rescans coalesce cleanly. */
 const iconFetches = new Map<string, string>()
-let checkingUpdates: Promise<void> | null = null
-let updatesStarted = false
 
 /** Marks startup plugin discovery as pending before shell PATH adoption begins. */
 export function deferPluginStartup(): void {
@@ -87,7 +79,6 @@ export function startPlugins(): void {
     }
     for (const [id, dir] of discover()) void load(id, dir)
     watch()
-    startPluginUpdates()
   } finally {
     releaseStartup?.()
     releaseStartup = null
@@ -415,46 +406,4 @@ function messages(err: unknown): string[] {
 
 function ignored(name: string): boolean {
   return name.startsWith('.') || name === 'node_modules'
-}
-
-const updateDeps: PluginUpdateDeps = {
-  installed: () =>
-    Object.values(getState().plugins).flatMap((plugin) => {
-      if (plugin.origin !== 'installed') return []
-      const record = readInstallRecord(plugin.dir)
-      return record ? [{ id: plugin.id, version: record.version, source: record.source }] : []
-    }),
-  hubVersion: async (handle, name) => (await hubItem(handle, name))?.shown?.version ?? null,
-  githubVersion: latestReleaseTag,
-  setAvailable: (id, installedVersion, available) => {
-    update((state) => {
-      const plugin = state.plugins[id]
-      if (!plugin?.install || plugin.install.version !== installedVersion) return state
-      if ((plugin.install.available ?? null) === available) return state
-      return {
-        ...state,
-        plugins: {
-          ...state.plugins,
-          [id]: { ...plugin, install: { ...plugin.install, available } },
-        },
-      }
-    })
-  },
-  notice: (text) => addNotice('plugins', text),
-}
-
-function checkInstalledPluginUpdates(): Promise<void> {
-  if (!checkingUpdates) {
-    checkingUpdates = checkPluginUpdates(updateDeps).finally(() => {
-      checkingUpdates = null
-    })
-  }
-  return checkingUpdates
-}
-
-function startPluginUpdates(): void {
-  if (updatesStarted) return
-  updatesStarted = true
-  setTimeout(() => void checkInstalledPluginUpdates(), FIRST_UPDATE_CHECK_MS)
-  setInterval(() => void checkInstalledPluginUpdates(), UPDATE_CHECK_EVERY_MS)
 }

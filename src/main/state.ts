@@ -73,6 +73,8 @@ export interface MainState {
   plugins: Record<string, PluginInfo>
   /** The plugin being installed with no prompt (plugins/default-install.ts), while it is. Never persisted. */
   installing: string | null
+  /** Whether official, Hub-reviewed plugins update automatically in the background when idle. Persisted in state.json. */
+  pluginAutoUpdate: boolean
   /** One per skill found, the user's and the plugins'. Rebuilt by every scan; never read from disk. */
   skills: Record<string, SkillInfo>
   /** The skills the user turned off, by id. Persisted in state.json. */
@@ -268,6 +270,7 @@ export function toPublic(state: MainState): AppState {
     connections: state.connections,
     plugins: state.plugins,
     installing: state.installing,
+    pluginAutoUpdate: state.pluginAutoUpdate,
     skills: state.skills,
     disabledSkills: state.disabledSkills,
     secretRequests: state.secretRequests,

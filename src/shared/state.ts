@@ -279,6 +279,8 @@ export interface AppState {
   plugins: Record<string, PluginInfo>
   /** The plugin being installed with no prompt, one of those a Jaspers sign-up comes with during setup, while it is. Never persisted. */
   installing: string | null
+  /** Whether official, Hub-reviewed plugins update automatically in the background when idle. Persisted in state.json. */
+  pluginAutoUpdate: boolean
   /** Every skill main found, the user's and the plugins', by id. Rebuilt by every scan; never persisted. */
   skills: Record<string, SkillInfo>
   /** The ids of skills the user turned off. Persisted in state.json. */
@@ -453,6 +455,10 @@ export type Action =
   | { type: 'plugin.clearSecret'; plugin: string; key: string }
   /** Only for a plugin installed from a source: the folder goes to the trash. */
   | { type: 'plugin.remove'; id: string }
+  /** Turns automatic updates for official, Hub-reviewed plugins on or off. Only the user's own act reaches this. */
+  | { type: 'plugins.setAutoUpdate'; enabled: boolean }
+  /** Checks installed plugins for updates now, auto-updating eligible official Hub plugins when enabled. */
+  | { type: 'plugins.checkUpdates' }
   /** Revokes a saved destination or thread approval for a write source. */
   | { type: 'sourceApproval.remove'; id: string }
   /** Turns pro mode on or off, or changes one of its limits. Only the user's own act reaches this. */

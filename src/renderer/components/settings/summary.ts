@@ -66,3 +66,9 @@ export function shownEntry(open: string | null, ids: readonly string[]): { id: s
 export function skillTitle(skill: SkillInfo): string {
   return skill.userInvocable && skill.error === null ? `/${skill.id}` : skill.id
 }
+
+/** The subtitle on Settings > Plugins' Updates row: waiting count when any wait, else the auto-update mode. */
+export function pluginUpdatesLine(autoUpdate: boolean, waitingCount: number): string {
+  if (waitingCount > 0) return `${waitingCount} ${waitingCount === 1 ? 'update' : 'updates'} available`
+  return autoUpdate ? 'Automatic' : 'Manual'
+}
