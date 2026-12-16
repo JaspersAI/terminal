@@ -1,9 +1,12 @@
+import crypto from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
 import {
   app,
+  BrowserWindow,
   ipcMain,
   session,
   WebContentsView,
-  type BrowserWindow,
   type Session,
   type WebContents,
   type WebPreferences,
@@ -11,6 +14,7 @@ import {
 import { zoomKey } from '../../shared/app/eye-events'
 import {
   BROWSER_PARTITION,
+  BROWSER_VIEW,
   browserEmulationOverrideForUrl,
   browserRequestHeaders,
   browserStealthScript,
@@ -35,6 +39,7 @@ import {
   browserReadPageScript,
   browserResolveTargetScript,
   browserSelectAllActiveScript,
+  extractBrowserTextSummary,
   MAX_BROWSER_CONTROL_LABEL,
   MAX_BROWSER_CONTROLS,
   resolveBrowserKeySpec,
@@ -43,7 +48,17 @@ import {
   type BrowserKeySpec,
   type BrowserPageControl,
 } from '../../shared/grid/browser-interact'
+import {
+  LOCAL_BROWSER_DOWNLOADS_CAP,
+  sanitizeDownloadFilename,
+  type BrowserDownloadRecord,
+  type LocalBrowserActionRequest,
+  type LocalBrowserPanelInfo,
+} from '../../shared/grid/local-browser-api'
+import type { LocalBrowserActionResponse } from './local-browser-server'
 import { PANEL_TEXT_MAX, panelOf, stepZoom, tileZoom } from '../../shared/grid/grid'
+import { replicaAt } from '../collab/collab'
+import { getGrids } from './grid'
 import { publishChecked, publishTextChecked, replacePanelStateChecked, setPanelStateChecked } from '../actions'
 import { getState, subscribe } from '../state'
 import {
@@ -720,6 +735,44 @@ function browserSession(): Session {
     callback(ALLOWED_PERMISSIONS.has(permission))
   })
   partition.setPermissionCheckHandler((_webContents, permission) => ALLOWED_PERMISSIONS.has(permission))
+  partition.on('will-download', (_event, item) => {
+    if (!localBrowserDownloadsDir) return
+    try {
+      fs.mkdirSync(localBrowserDownloadsDir, { recursive: true })
+      const safeName = sanitizeDownloadFilename(item.getFilename())
+      const destPath = uniqueDownloadPath(localBrowserDownloadsDir, safeName)
+      item.setSavePath(destPath)
+      const record: BrowserDownloadRecord = {
+        id: `dl_${crypto.randomBytes(6).toString('hex')}`,
+        filename: path.basename(destPath),
+        path: destPath,
+        mimeType: item.getMimeType() || 'application/octet-stream',
+        url: item.getURL() || '',
+        totalBytes: item.getTotalBytes(),
+        receivedBytes: item.getReceivedBytes(),
+        state: 'progressing',
+        startedAt: new Date().toISOString(),
+        completedAt: null,
+      }
+      recentBrowserDownloads.unshift(record)
+      if (recentBrowserDownloads.length > LOCAL_BROWSER_DOWNLOADS_CAP) {
+        recentBrowserDownloads.length = LOCAL_BROWSER_DOWNLOADS_CAP
+      }
+      item.on('updated', (_e, state) => {
+        record.receivedBytes = item.getReceivedBytes()
+        record.totalBytes = item.getTotalBytes()
+        record.state = state === 'interrupted' ? 'interrupted' : 'progressing'
+      })
+      item.once('done', (_e, state) => {
+        record.receivedBytes = item.getReceivedBytes()
+        record.totalBytes = item.getTotalBytes()
+        record.state = state === 'completed' ? 'completed' : state === 'cancelled' ? 'cancelled' : 'interrupted'
+        record.completedAt = new Date().toISOString()
+      })
+    } catch {
+      // Leave default Electron download behavior if save path setup fails.
+    }
+  })
   configuredSession = partition
   return partition
 }
@@ -1356,6 +1409,7 @@ export function registerBrowserIpc(): void {
 }
 
 export function closeAllBrowsers(): void {
+  closeLocalBrowserWindow()
   activeManager?.closeAll()
 }
 
@@ -1375,4 +1429,529 @@ export async function interactBrowserPanel(
   signal?: AbortSignal,
 ): Promise<BrowserInteractionResult> {
   return manager().interact(workspaceId, panelId, interaction, signal)
+}
+
+// Local browser API backing: shares `persist:browser` and `createNativeView` so local tools can drive
+// either an existing `core/browser` panel or a dedicated window without disrupting the user's grid.
+
+let localBrowserDownloadsDir: string | null = null
+const recentBrowserDownloads: BrowserDownloadRecord[] = []
+
+interface LocalBrowserTab {
+  id: string
+  view: ManagedBrowserView
+}
+
+interface LocalBrowserController {
+  win: BrowserWindow
+  tabs: LocalBrowserTab[]
+  activeTabId: string
+  nextTabSeq: number
+}
+
+let localBrowser: LocalBrowserController | null = null
+
+function uniqueDownloadPath(dir: string, filename: string): string {
+  const ext = path.extname(filename)
+  const stem = ext ? filename.slice(0, -ext.length) : filename
+  let candidate = path.join(dir, filename)
+  let suffix = 1
+  while (fs.existsSync(candidate) && suffix < 1000) {
+    candidate = path.join(dir, `${stem}-${suffix}${ext}`)
+    suffix++
+  }
+  return candidate
+}
+
+function waitAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve()
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      resolve()
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+async function waitForViewSettle(view: ManagedBrowserView, waitMs: number, signal?: AbortSignal): Promise<void> {
+  const deadline = Date.now() + Math.max(0, waitMs)
+  if (view.isLoading()) {
+    while (view.isLoading() && Date.now() < deadline && !signal?.aborted) {
+      await waitAbortable(100, signal)
+    }
+  }
+  const remaining = Math.min(350, Math.max(0, deadline - Date.now()))
+  if (remaining > 0) await waitAbortable(remaining, signal)
+}
+
+export function setLocalBrowserDownloadsDir(dir: string | null): void {
+  localBrowserDownloadsDir = dir
+  if (dir) {
+    // Ensure the persist:browser session has its will-download listener attached before first use.
+    browserSession()
+  }
+}
+
+export function listBrowserDownloads(limit = 20): BrowserDownloadRecord[] {
+  const cap = Math.max(1, Math.min(LOCAL_BROWSER_DOWNLOADS_CAP, Math.round(limit)))
+  return recentBrowserDownloads.slice(0, cap).map((r) => ({ ...r }))
+}
+
+export function listLocalBrowserPanels(): LocalBrowserPanelInfo[] {
+  const state = getState()
+  const out: LocalBrowserPanelInfo[] = []
+  for (const workspace of state.workspaces) {
+    const grids = getGrids(workspace.id)
+    for (const grid of Object.values(grids)) {
+      for (const el of grid.elements) {
+        let panel: ReturnType<typeof panelOf>
+        try {
+          panel = panelOf(grid, el.panelId)
+        } catch {
+          continue
+        }
+        if (panel.content.kind !== 'view' || panel.content.view !== BROWSER_VIEW) continue
+        if (replicaAt(workspace.id, el.id)) continue
+        const output = (typeof panel.output === 'object' && panel.output !== null ? panel.output : {}) as Record<
+          string,
+          unknown
+        >
+        const stateObj = (typeof panel.state === 'object' && panel.state !== null ? panel.state : {}) as Record<
+          string,
+          unknown
+        >
+        out.push({
+          workspaceId: workspace.id,
+          panelId: panel.id,
+          elementId: el.id,
+          url:
+            typeof output['url'] === 'string'
+              ? output['url']
+              : typeof stateObj['url'] === 'string'
+                ? stateObj['url']
+                : '',
+          title: typeof output['title'] === 'string' ? output['title'] : '',
+          loading: output['loading'] === true,
+          active: workspace.id === state.currentWorkspaceId,
+        })
+      }
+    }
+  }
+  return out
+}
+
+function layoutLocalBrowser(ctrl: LocalBrowserController): void {
+  if (ctrl.win.isDestroyed()) return
+  const [width = 1280, height = 860] = ctrl.win.getContentSize()
+  const bounds: BrowserBounds = { x: 0, y: 0, width: Math.max(100, width), height: Math.max(100, height) }
+  for (const tab of ctrl.tabs) {
+    const raw = nativeViews.get(tab.view)
+    if (!raw || raw.webContents.isDestroyed()) continue
+    const isActive = tab.id === ctrl.activeTabId
+    if (isActive) {
+      if (!ctrl.win.contentView.children.includes(raw)) ctrl.win.contentView.addChildView(raw)
+      tab.view.setBounds(bounds)
+      tab.view.setVisible(true)
+      tab.view.setBackgrounded?.(false)
+    } else {
+      tab.view.setVisible(false)
+      tab.view.setBackgrounded?.(true)
+      if (ctrl.win.contentView.children.includes(raw)) ctrl.win.contentView.removeChildView(raw)
+    }
+  }
+}
+
+function createLocalBrowserTab(
+  ctrl: LocalBrowserController,
+  initialUrl = DEFAULT_BROWSER_URL,
+  factory?: (events: BrowserViewEvents) => ManagedBrowserView,
+): LocalBrowserTab {
+  const id = `t${ctrl.nextTabSeq++}`
+  const tabEvents: BrowserViewEvents = {
+    onDidStartLoading: () => undefined,
+    onDidStopLoading: () => undefined,
+    onDidNavigate: () => undefined,
+    onDidFailLoad: () => undefined,
+    onPageTitleUpdated: (title) => {
+      if (ctrl.activeTabId === id && !ctrl.win.isDestroyed() && title) {
+        ctrl.win.setTitle(`Jaspers Browser — ${title}`)
+      }
+    },
+    onFocus: () => undefined,
+    onOpenWindow: (url, createAdopted) => {
+      const next = createLocalBrowserTab(ctrl, url || DEFAULT_BROWSER_URL, createAdopted)
+      ctrl.tabs.push(next)
+      ctrl.activeTabId = next.id
+      layoutLocalBrowser(ctrl)
+      if (!createAdopted && isBrowserUrl(url)) {
+        void next.view.loadURL(url).catch(() => undefined)
+      }
+      return next.view
+    },
+    onClose: () => {
+      const idx = ctrl.tabs.findIndex((t) => t.id === id)
+      if (idx === -1) return
+      ctrl.tabs.splice(idx, 1)
+      if (ctrl.tabs.length === 0) {
+        const replacement = createLocalBrowserTab(ctrl, DEFAULT_BROWSER_URL)
+        ctrl.tabs.push(replacement)
+        ctrl.activeTabId = replacement.id
+      } else if (ctrl.activeTabId === id) {
+        ctrl.activeTabId = ctrl.tabs[Math.max(0, idx - 1)]!.id
+      }
+      layoutLocalBrowser(ctrl)
+    },
+  }
+  const view = factory ? factory(tabEvents) : createNativeView(tabEvents, undefined, initialUrl)
+  return { id, view }
+}
+
+function ensureLocalBrowser(): LocalBrowserController {
+  if (localBrowser && !localBrowser.win.isDestroyed()) {
+    return localBrowser
+  }
+  const win = new BrowserWindow({
+    width: 1280,
+    height: 860,
+    show: false,
+    title: 'Jaspers Browser',
+    webPreferences: {
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  })
+  const ctrl: LocalBrowserController = {
+    win,
+    tabs: [],
+    activeTabId: '',
+    nextTabSeq: 1,
+  }
+  const firstTab = createLocalBrowserTab(ctrl, DEFAULT_BROWSER_URL)
+  ctrl.tabs.push(firstTab)
+  ctrl.activeTabId = firstTab.id
+  win.on('resize', () => layoutLocalBrowser(ctrl))
+  win.once('closed', () => {
+    for (const tab of ctrl.tabs) {
+      try {
+        tab.view.destroy()
+      } catch {
+        // Ignore teardown errors on close.
+      }
+    }
+    ctrl.tabs = []
+    if (localBrowser === ctrl) localBrowser = null
+  })
+  layoutLocalBrowser(ctrl)
+  localBrowser = ctrl
+  return ctrl
+}
+
+export function closeLocalBrowserWindow(): void {
+  const ctrl = localBrowser
+  localBrowser = null
+  if (!ctrl) return
+  for (const tab of ctrl.tabs) {
+    try {
+      tab.view.destroy()
+    } catch {
+      // Ignore teardown errors.
+    }
+  }
+  ctrl.tabs = []
+  if (!ctrl.win.isDestroyed()) ctrl.win.destroy()
+}
+
+export function getLocalBrowserWindowStatus(): { windowOpen: boolean; windowVisible: boolean } {
+  const open = Boolean(localBrowser && !localBrowser.win.isDestroyed())
+  const visible = Boolean(open && localBrowser!.win.isVisible())
+  return { windowOpen: open, windowVisible: visible }
+}
+
+function activeLocalTab(ctrl: LocalBrowserController): LocalBrowserTab {
+  return ctrl.tabs.find((t) => t.id === ctrl.activeTabId) ?? ctrl.tabs[0]!
+}
+
+function formatLocalTabs(
+  ctrl: LocalBrowserController,
+): Array<{ id: string; url: string; title: string; active: boolean }> {
+  return ctrl.tabs.map((t) => ({
+    id: t.id,
+    url: t.view.getURL(),
+    title: t.view.getTitle(),
+    active: t.id === ctrl.activeTabId,
+  }))
+}
+
+async function snapshotLocalWindow(
+  ctrl: LocalBrowserController,
+  action: string,
+  detail: string,
+): Promise<LocalBrowserActionResponse> {
+  const tab = activeLocalTab(ctrl)
+  const rawText = (await tab.view.readPageText()) || ''
+  const { textPreview, controls } = extractBrowserTextSummary(rawText)
+  return {
+    ok: true,
+    target: 'local_window',
+    action,
+    detail,
+    url: tab.view.getURL(),
+    title: tab.view.getTitle(),
+    loading: tab.view.isLoading(),
+    visible: !ctrl.win.isDestroyed() && ctrl.win.isVisible(),
+    controls,
+    textPreview,
+    text: rawText,
+    tabs: formatLocalTabs(ctrl),
+    downloads: listBrowserDownloads(10),
+  }
+}
+
+function resolveGridPanelTarget(panelId: string, workspaceId?: string): { workspaceId: string; panelId: string } {
+  const panels = listLocalBrowserPanels()
+  const match = panels.find(
+    (p) => (!workspaceId || p.workspaceId === workspaceId) && (p.panelId === panelId || p.elementId === panelId),
+  )
+  if (!match) {
+    throw new Error(`No browser panel found matching ${JSON.stringify(panelId)}.`)
+  }
+  return { workspaceId: match.workspaceId, panelId: match.panelId }
+}
+
+export async function executeLocalBrowserAction(
+  req: LocalBrowserActionRequest,
+  downloadsDir: string,
+  signal: AbortSignal,
+): Promise<LocalBrowserActionResponse> {
+  if (req.kind === 'downloads') {
+    return {
+      ok: true,
+      target: 'downloads',
+      action: 'downloads',
+      downloads: listBrowserDownloads(req.limit),
+    }
+  }
+  if (req.kind === 'close') {
+    closeLocalBrowserWindow()
+    return {
+      ok: true,
+      target: 'local_window',
+      action: 'close',
+      detail: 'Closed local browser window.',
+      visible: false,
+    }
+  }
+  if (req.kind === 'hide') {
+    if (localBrowser && !localBrowser.win.isDestroyed()) {
+      localBrowser.win.hide()
+    }
+    return {
+      ok: true,
+      target: 'local_window',
+      action: 'hide',
+      detail: 'Hid local browser window.',
+      visible: false,
+    }
+  }
+  if (req.kind === 'show') {
+    const ctrl = ensureLocalBrowser()
+    layoutLocalBrowser(ctrl)
+    ctrl.win.show()
+    if (req.focus) {
+      ctrl.win.focus()
+      if (process.platform === 'darwin') {
+        try {
+          app.focus({ steal: true })
+        } catch {
+          // Ignore focus errors in headless/sandbox environments.
+        }
+      }
+    }
+    return snapshotLocalWindow(ctrl, 'show', 'Brought Jaspers Browser window to the front.')
+  }
+
+  // Optional grid panel targeting when caller specifies an existing `core/browser` panelId/elementId.
+  if (req.panelId) {
+    const target = resolveGridPanelTarget(req.panelId, req.workspaceId)
+    if (req.kind === 'screenshot') {
+      throw new Error('Screenshot is only supported on the dedicated local browser window (omit panelId).')
+    }
+    if (req.kind === 'read') {
+      const text = (await syncBrowserPanelText(target.workspaceId, target.panelId, signal)) || ''
+      const { textPreview, controls } = extractBrowserTextSummary(text)
+      const panelInfo = listLocalBrowserPanels().find(
+        (p) => p.workspaceId === target.workspaceId && p.panelId === target.panelId,
+      )
+      return {
+        ok: true,
+        target: `panel:${target.panelId}`,
+        action: 'read',
+        url: panelInfo?.url || '',
+        title: panelInfo?.title || '',
+        loading: panelInfo?.loading === true,
+        controls,
+        textPreview,
+        text,
+        downloads: listBrowserDownloads(10),
+      }
+    }
+    const result = await interactBrowserPanel(target.workspaceId, target.panelId, req.interaction, signal)
+    const { textPreview, controls } = extractBrowserTextSummary(result.snapshot.text)
+    return {
+      ok: true,
+      target: `panel:${target.panelId}`,
+      action: result.action,
+      detail: result.detail,
+      url: result.snapshot.url,
+      title: result.snapshot.title,
+      loading: result.snapshot.loading,
+      controls,
+      textPreview,
+      text: result.snapshot.text || '',
+      tabs: result.snapshot.tabs?.map((t) => ({
+        id: t.id,
+        url: t.url,
+        title: t.title,
+        active: t.id === result.snapshot.activeTabId,
+      })),
+      downloads: listBrowserDownloads(10),
+    }
+  }
+
+  const ctrl = ensureLocalBrowser()
+  layoutLocalBrowser(ctrl)
+
+  if (req.kind === 'screenshot') {
+    const tab = activeLocalTab(ctrl)
+    const raw = nativeViews.get(tab.view)
+    if (!raw || raw.webContents.isDestroyed()) {
+      throw new Error('Local browser view is not available for screenshot.')
+    }
+    fs.mkdirSync(downloadsDir, { recursive: true })
+    const image = await raw.webContents.capturePage()
+    const png = image.toPNG()
+    const size = image.getSize()
+    const filename = `browser-${Date.now()}.png`
+    const outPath = path.join(downloadsDir, filename)
+    fs.writeFileSync(outPath, png)
+    return {
+      ok: true,
+      target: 'local_window',
+      action: 'screenshot',
+      detail: `Captured ${size.width}x${size.height} PNG screenshot.`,
+      url: tab.view.getURL(),
+      title: tab.view.getTitle(),
+      visible: ctrl.win.isVisible(),
+      screenshotPath: outPath,
+      width: size.width,
+      height: size.height,
+      bytes: png.length,
+    }
+  }
+
+  if (req.kind === 'read') {
+    const tab = activeLocalTab(ctrl)
+    await waitForViewSettle(tab.view, req.waitMs, signal)
+    return snapshotLocalWindow(ctrl, 'read', 'Read active local browser tab.')
+  }
+
+  if (req.show === true) {
+    ctrl.win.show()
+    ctrl.win.focus()
+    if (process.platform === 'darwin') {
+      try {
+        app.focus({ steal: true })
+      } catch {
+        // Ignore focus errors.
+      }
+    }
+  } else if (req.show === false && ctrl.win.isVisible()) {
+    ctrl.win.hide()
+  }
+
+  const interaction = req.interaction
+  let detail = ''
+  switch (interaction.action) {
+    case 'navigate': {
+      const tab = activeLocalTab(ctrl)
+      await tab.view.loadURL(interaction.url)
+      await waitForViewSettle(tab.view, Math.max(req.waitMs, 1_000), signal)
+      detail = `Navigated to ${interaction.url}.`
+      break
+    }
+    case 'back': {
+      const tab = activeLocalTab(ctrl)
+      tab.view.goBack()
+      await waitForViewSettle(tab.view, req.waitMs, signal)
+      detail = 'Navigated back.'
+      break
+    }
+    case 'forward': {
+      const tab = activeLocalTab(ctrl)
+      tab.view.goForward()
+      await waitForViewSettle(tab.view, req.waitMs, signal)
+      detail = 'Navigated forward.'
+      break
+    }
+    case 'reload': {
+      const tab = activeLocalTab(ctrl)
+      tab.view.reload()
+      await waitForViewSettle(tab.view, Math.max(req.waitMs, 800), signal)
+      detail = 'Reloaded page.'
+      break
+    }
+    case 'new_tab': {
+      const next = createLocalBrowserTab(ctrl, interaction.url)
+      ctrl.tabs.push(next)
+      ctrl.activeTabId = next.id
+      layoutLocalBrowser(ctrl)
+      await next.view.loadURL(interaction.url)
+      await waitForViewSettle(next.view, Math.max(req.waitMs, 1_000), signal)
+      detail = `Opened tab ${next.id} at ${interaction.url}.`
+      break
+    }
+    case 'select_tab': {
+      const target = ctrl.tabs.find((t) => t.id === interaction.tabId)
+      if (!target) throw new Error(`Unknown browser tab ${JSON.stringify(interaction.tabId)}.`)
+      ctrl.activeTabId = target.id
+      layoutLocalBrowser(ctrl)
+      detail = `Switched to tab ${target.id}.`
+      break
+    }
+    case 'close_tab': {
+      const targetId = interaction.tabId || ctrl.activeTabId
+      const idx = ctrl.tabs.findIndex((t) => t.id === targetId)
+      if (idx === -1) throw new Error(`Unknown browser tab ${JSON.stringify(targetId)}.`)
+      const [removed] = ctrl.tabs.splice(idx, 1)
+      removed?.view.destroy()
+      if (ctrl.tabs.length === 0) {
+        const replacement = createLocalBrowserTab(ctrl, DEFAULT_BROWSER_URL)
+        ctrl.tabs.push(replacement)
+        ctrl.activeTabId = replacement.id
+      } else if (ctrl.activeTabId === targetId) {
+        ctrl.activeTabId = ctrl.tabs[Math.max(0, idx - 1)]!.id
+      }
+      layoutLocalBrowser(ctrl)
+      detail = `Closed tab ${targetId}.`
+      break
+    }
+    default: {
+      const tab = activeLocalTab(ctrl)
+      if (!tab.view.interact) {
+        throw new Error('Browser view does not support interactive input.')
+      }
+      const outcome = await tab.view.interact(interaction, signal)
+      await waitForViewSettle(tab.view, req.waitMs, signal)
+      detail = outcome.detail
+      break
+    }
+  }
+
+  return snapshotLocalWindow(ctrl, interaction.action, detail)
 }
