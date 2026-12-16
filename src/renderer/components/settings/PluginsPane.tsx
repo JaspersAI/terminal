@@ -643,8 +643,8 @@ function PluginUpdatesSection({ waiting, installer }: { waiting: PluginInfo[]; i
           Plugin updates
         </h3>
         <p className="mt-1 text-sm text-muted-foreground">
-          Checks after launch and every few hours. Official, reviewed Jaspers Hub plugins update automatically when
-          idle; third-party and GitHub plugins always ask first.
+          Checks after launch and every few hours. Official, reviewed Jaspers Hub plugins update automatically when no
+          jobs or requests are running; third-party and GitHub plugins always ask first.
         </p>
       </div>
       {failed && <p className="mt-3 text-sm break-words text-destructive">{failed}</p>}
@@ -654,7 +654,7 @@ function PluginUpdatesSection({ waiting, installer }: { waiting: PluginInfo[]; i
           label="Automatic updates"
           hint={
             autoUpdate
-              ? 'On: official, reviewed plugins from Jaspers Hub update automatically when idle.'
+              ? 'On: official, reviewed plugins from Jaspers Hub update automatically when no jobs or requests are running.'
               : 'Off: updates are checked in the background and wait here until you install them.'
           }
         >

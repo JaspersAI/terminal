@@ -228,3 +228,32 @@ test('stageHubUpdate returns null for the same archive hash and stages a newer H
   assert.equal(readInstallRecord(dir)?.sha256, sha256(next))
   assert.deepEqual(stages(), [])
 })
+
+test('stageHubUpdate does not block interactive installs holding withInstallLock', async () => {
+  const initial = await stageFromHub('acme', 'demo')
+  await commitStaged(initial)
+  const record = readInstallRecord(path.join(homePluginsRoot(), 'demo'))!
+
+  const next = await packed('demo', '1.2.0')
+  served = {
+    ...served,
+    item: { ...served.item!, listed: '1.2.0', shown: { version: '1.2.0', state: 'approved' } },
+    archive: next,
+    headers: { 'x-hub-version': '1.2.0', 'x-hub-sha256': sha256(next), 'x-hub-reviewed': 'true' },
+  }
+
+  let releaseInteractive!: () => void
+  const interactiveGate = new Promise<void>((resolve) => {
+    releaseInteractive = resolve
+  })
+  const interactive = withInstallLock(async () => {
+    await interactiveGate
+  })
+  const staged = await stageHubUpdate('acme', 'demo', { id: 'demo', sha256: record.sha256 })
+  assert.ok(staged)
+  assert.equal(staged.manifest.version, '1.2.0')
+  await discardStaged(staged)
+  releaseInteractive()
+  await interactive
+  assert.deepEqual(stages(), [])
+})

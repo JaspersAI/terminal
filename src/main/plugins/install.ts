@@ -41,8 +41,8 @@ import { getState, update } from '../state'
 // says Install; after that, the folder moves into the user's plugins and the watcher builds it like
 // any other. The Settings pane and onboarding's Plugins step start this over the three IPC calls
 // below; the assistant's install_plugin tool starts it from a link and asks the user before confirming.
-// Unasked: what a Jaspers sign-up comes with, Jaspers Research, the item default-install.ts
-// allows, which only the sign-in during setup starts. No tool reaches that unasked path.
+// Unasked: Jaspers Research on setup sign-in (default-install.ts) and background auto-updates for
+// already-installed official, Hub-reviewed plugins (plugin-updates.ts). No tool reaches either path.
 
 /** The install the prompt is asking about, under its token. */
 interface Held {
@@ -196,10 +196,11 @@ function asToken(raw: unknown): string {
 
 const FIRST_UPDATE_CHECK_MS = 10_000
 const UPDATE_CHECK_EVERY_MS = 4 * 60 * 60 * 1000
-const BUSY_UPDATE_RETRY_MS = 5 * 60_000
+const BUSY_RETRY_DELAYS_MS = [60_000, 5 * 60_000, 15 * 60_000]
 
 let checkingUpdates: Promise<void> | null = null
 let busyUpdateRetry: NodeJS.Timeout | null = null
+let busyRetryAttempt = 0
 let updatesStarted = false
 const pluginUpdateState = createPluginUpdateState()
 
@@ -262,22 +263,32 @@ const updateDeps: PluginUpdateDeps = {
 }
 
 /** Checks installed plugins for updates now, auto-updating eligible official Hub plugins when enabled. */
-export async function checkInstalledPluginUpdates(options: PluginUpdateOptions = {}): Promise<void> {
+export async function checkInstalledPluginUpdates(
+  options: PluginUpdateOptions & { force?: boolean } = {},
+): Promise<void> {
   if (busyUpdateRetry) {
     clearTimeout(busyUpdateRetry)
     busyUpdateRetry = null
   }
-  if (checkingUpdates) {
-    await checkingUpdates
-    if (!options.manual) return
+  const mustRun = options.manual === true || options.force === true
+  if (checkingUpdates && !mustRun) {
+    return checkingUpdates
   }
+  while (checkingUpdates) {
+    await checkingUpdates.catch(() => undefined)
+  }
+  if (!options.onlyIds) busyRetryAttempt = 0
   const run = checkPluginUpdates(updateDeps, pluginUpdateState, options)
     .then((result) => {
-      if (result.deferred.length > 0 && busyUpdateRetry === null) {
+      if (result.deferred.length > 0 && busyRetryAttempt < BUSY_RETRY_DELAYS_MS.length && busyUpdateRetry === null) {
+        const delay = BUSY_RETRY_DELAYS_MS[busyRetryAttempt++]!
+        const deferredIds = new Set(result.deferred)
         busyUpdateRetry = setTimeout(() => {
           busyUpdateRetry = null
-          void checkInstalledPluginUpdates()
-        }, BUSY_UPDATE_RETRY_MS)
+          void checkInstalledPluginUpdates({ onlyIds: deferredIds }).catch(() => undefined)
+        }, delay)
+      } else if (result.deferred.length === 0) {
+        busyRetryAttempt = 0
       }
     })
     .finally(() => {
@@ -292,6 +303,6 @@ export function startPluginUpdates(): void {
   if (updatesStarted) return
   updatesStarted = true
   onUpdateRequired(() => checkInstalledPluginUpdates())
-  setTimeout(() => void checkInstalledPluginUpdates(), FIRST_UPDATE_CHECK_MS)
-  setInterval(() => void checkInstalledPluginUpdates(), UPDATE_CHECK_EVERY_MS)
+  setTimeout(() => void checkInstalledPluginUpdates().catch(() => undefined), FIRST_UPDATE_CHECK_MS)
+  setInterval(() => void checkInstalledPluginUpdates().catch(() => undefined), UPDATE_CHECK_EVERY_MS)
 }

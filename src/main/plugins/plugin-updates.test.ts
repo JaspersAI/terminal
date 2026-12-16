@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { HubError } from '../hub/hub.ts'
 import { DownloadError } from './archive-fetch.ts'
 import type { Staged } from './install-stage.ts'
 import {
@@ -159,7 +160,7 @@ test('equal, older, or unparseable remote versions clear any available mark and 
   assert.deepEqual(notices, [])
 })
 
-test('a lookup that fails for one plugin leaves its state alone and does not stop checking the rest', async () => {
+test('a lookup failure in background checks leaves that plugin alone and still checks the rest; manual checks surface the error', async () => {
   const entries: PluginUpdateEntry[] = [
     { id: 'broken', version: '1.0.0', sha256: 'a', source: { kind: 'hub', handle: 'acme', name: 'broken' } },
     { id: 'sec', version: '1.0.0', sha256: 'b', source: { kind: 'hub', handle: 'jaspers', name: 'sec' } },
@@ -171,10 +172,16 @@ test('a lookup that fails for one plugin leaves its state alone and does not sto
       return { version: '1.0.1', official: true, reviewed: true }
     },
   })
-  await checkPluginUpdates(deps, createPluginUpdateState())
+  const bg = await checkPluginUpdates(deps, createPluginUpdateState())
   assert.deepEqual(committed, [])
   assert.deepEqual(available, { sec: '1.0.1' })
   assert.deepEqual(notices, ['Plugin sec 1.0.1 is available (installed: 1.0.0). Update it in Settings > Plugins.'])
+  assert.equal(bg.lookupErrors.length, 1)
+
+  await assert.rejects(
+    checkPluginUpdates(deps, createPluginUpdateState(), { manual: true }),
+    /Could not check all plugins for updates.*Hub could not be reached/,
+  )
 })
 
 test('archive headers that drop official or reviewed status abort auto-update and fall back to manual', async () => {
@@ -206,59 +213,76 @@ test('auto-update never silently downgrades if the unpacked manifest version is 
   assert.deepEqual(available, { sec: null })
 })
 
-test('busy plugins are deferred without nagging notices and updated once idle', async () => {
+test('busy plugins are deferred without nagging notices and scoped retries only re-check deferred ids', async () => {
   const entries: PluginUpdateEntry[] = [
-    { id: 'agents', version: '1.0.0', sha256: 'old', source: { kind: 'hub', handle: 'jaspers', name: 'agents' } },
+    { id: 'agents', version: '1.0.0', sha256: 'old-a', source: { kind: 'hub', handle: 'jaspers', name: 'agents' } },
+    { id: 'sec', version: '1.0.0', sha256: 'old-s', source: { kind: 'hub', handle: 'jaspers', name: 'sec' } },
   ]
   let busy = true
+  const lookedUp: string[] = []
   const state = createPluginUpdateState()
   const { deps, available, notices, committed, stagedCount } = fake(entries, {
-    hubItem: async () => ({ version: '1.1.0', official: true, reviewed: true }),
-    isBusy: () => busy,
+    hubItem: async (_handle, name) => {
+      lookedUp.push(name)
+      return { version: name === 'agents' ? '1.1.0' : '1.0.0', official: true, reviewed: true }
+    },
+    isBusy: (id) => id === 'agents' && busy,
   })
 
   const first = await checkPluginUpdates(deps, state)
   assert.deepEqual(first.deferred, ['agents'])
   assert.deepEqual(committed, [])
   assert.deepEqual(stagedCount, {})
-  assert.deepEqual(available, { agents: '1.1.0' })
+  assert.deepEqual(available, { agents: '1.1.0', sec: null })
   assert.deepEqual(notices, [])
 
   busy = false
-  const second = await checkPluginUpdates(deps, state)
+  lookedUp.length = 0
+  const second = await checkPluginUpdates(deps, state, { onlyIds: new Set(first.deferred) })
+  assert.deepEqual(lookedUp, ['agents'])
   assert.deepEqual(second.deferred, [])
   assert.deepEqual(committed, ['agents@1.1.0'])
-  assert.deepEqual(available, { agents: null })
+  assert.deepEqual(available, { agents: null, sec: null })
   assert.deepEqual(notices, [])
 })
 
-test('concurrent plugin edits or turning off auto-update mid-flight discard the stage without committing', async () => {
+test('toggling auto-update off mid-download skips verifyStaged, and edits during verifyStaged abort before commit', async () => {
   const entries: PluginUpdateEntry[] = [
     { id: 'sec', version: '1.0.0', sha256: 'old', source: { kind: 'hub', handle: 'jaspers', name: 'sec' } },
   ]
-  const changed = fake(entries, {
-    hubItem: async () => ({ version: '1.1.0', official: true, reviewed: true }),
-    isUnchanged: () => false,
-  })
-  await checkPluginUpdates(changed.deps, createPluginUpdateState())
-  assert.deepEqual(changed.committed, [])
-  assert.deepEqual(changed.discarded, ['sec@1.1.0'])
-
   let enabled = true
-  const toggled = fake(entries, {
+  let verifiedDuringToggle = false
+  const toggledBeforeVerify = fake(entries, {
     autoUpdateEnabled: () => enabled,
     hubItem: async () => ({ version: '1.1.0', official: true, reviewed: true }),
-    verifyStaged: async () => {
+    stageHubUpdate: async () => {
       enabled = false
+      return stagedOf('sec', '1.1.0')
+    },
+    verifyStaged: async () => {
+      verifiedDuringToggle = true
     },
   })
-  await checkPluginUpdates(toggled.deps, createPluginUpdateState())
-  assert.deepEqual(toggled.committed, [])
-  assert.deepEqual(toggled.discarded, ['sec@1.1.0'])
-  assert.deepEqual(toggled.available, { sec: '1.1.0' })
+  await checkPluginUpdates(toggledBeforeVerify.deps, createPluginUpdateState())
+  assert.equal(verifiedDuringToggle, false)
+  assert.deepEqual(toggledBeforeVerify.committed, [])
+  assert.deepEqual(toggledBeforeVerify.discarded, ['sec@1.1.0'])
+  assert.deepEqual(toggledBeforeVerify.available, { sec: '1.1.0' })
+
+  let unchanged = true
+  const editedDuringVerify = fake(entries, {
+    hubItem: async () => ({ version: '1.1.0', official: true, reviewed: true }),
+    isUnchanged: () => unchanged,
+    verifyStaged: async () => {
+      unchanged = false
+    },
+  })
+  await checkPluginUpdates(editedDuringVerify.deps, createPluginUpdateState())
+  assert.deepEqual(editedDuringVerify.committed, [])
+  assert.deepEqual(editedDuringVerify.discarded, ['sec@1.1.0'])
 })
 
-test('a staged update that fails isolated verification is discarded, skipped until manual recheck, and never touches the live plugin', async () => {
+test('a staged update that fails isolated verification is discarded, not advertised for manual install, and retried on manual check', async () => {
   const entries: PluginUpdateEntry[] = [
     { id: 'sec', version: '1.0.0', sha256: 'old', source: { kind: 'hub', handle: 'jaspers', name: 'sec' } },
   ]
@@ -276,11 +300,12 @@ test('a staged update that fails isolated verification is discarded, skipped unt
   assert.deepEqual(discarded, ['sec@1.1.0'])
   assert.equal(stagedCount['sec'], 1)
   assert.equal(first.failed.length, 1)
-  assert.deepEqual(available, { sec: '1.1.0' })
+  assert.deepEqual(available, { sec: null })
 
-  // A subsequent background check skips re-downloading the same failing version.
+  // A subsequent background check skips re-downloading and still hides the rejected version.
   await checkPluginUpdates(deps, state)
   assert.equal(stagedCount['sec'], 1)
+  assert.deepEqual(available, { sec: null })
 
   // A manual Check for updates clears the skip and retries.
   failVerify = false
@@ -290,27 +315,51 @@ test('a staged update that fails isolated verification is discarded, skipped unt
   assert.deepEqual(third.updated, [{ id: 'sec', from: '1.0.0', to: '1.1.0' }])
 })
 
-test('transient download failures retry automatically on the next check without pinning a session skip', async () => {
+test('transient HubError, DownloadError, and stream drop failures retry automatically; SHA-256 rejection pins a session skip', async () => {
   const entries: PluginUpdateEntry[] = [
     { id: 'sec', version: '1.0.0', sha256: 'old', source: { kind: 'hub', handle: 'jaspers', name: 'sec' } },
   ]
   let attempts = 0
   const state = createPluginUpdateState()
+  const transientErrors: Error[] = [
+    new HubError(503, 'Service unavailable'),
+    new DownloadError('hub-api.jsprai.com answered 503 for the archive.', 503),
+    new TypeError('terminated'),
+  ]
   const { deps, committed } = fake(entries, {
     hubItem: async () => ({ version: '1.1.0', official: true, reviewed: true }),
     stageHubUpdate: async () => {
-      attempts++
-      if (attempts === 1) throw new DownloadError('hub-api.jsprai.com answered 503 for the archive.', 503)
+      const err = transientErrors[attempts++]
+      if (err) throw err
       return stagedOf('sec', '1.1.0')
     },
   })
 
-  const first = await checkPluginUpdates(deps, state)
-  assert.equal(first.failed.length, 1)
-  assert.deepEqual(committed, [])
+  for (let i = 0; i < transientErrors.length; i++) {
+    const failed = await checkPluginUpdates(deps, state)
+    assert.equal(failed.failed.length, 1)
+    assert.equal(state.failed.size, 0)
+  }
 
-  const second = await checkPluginUpdates(deps, state)
-  assert.equal(attempts, 2)
-  assert.deepEqual(second.updated, [{ id: 'sec', from: '1.0.0', to: '1.1.0' }])
+  const succeeded = await checkPluginUpdates(deps, state)
+  assert.equal(attempts, transientErrors.length + 1)
+  assert.deepEqual(succeeded.updated, [{ id: 'sec', from: '1.0.0', to: '1.1.0' }])
   assert.deepEqual(committed, ['sec@1.1.0'])
+
+  // A SHA-256 mismatch is an archive rejection and pins a session skip instead of re-downloading.
+  const badState = createPluginUpdateState()
+  let badAttempts = 0
+  const bad = fake(entries, {
+    hubItem: async () => ({ version: '1.1.0', official: true, reviewed: true }),
+    stageHubUpdate: async () => {
+      badAttempts++
+      throw new Error(
+        'The archive from Jaspers Hub is not the one Hub described (its SHA-256 differs). Nothing was installed.',
+      )
+    },
+  })
+  await checkPluginUpdates(bad.deps, badState)
+  await checkPluginUpdates(bad.deps, badState)
+  assert.equal(badAttempts, 1)
+  assert.deepEqual(bad.available, { sec: null })
 })

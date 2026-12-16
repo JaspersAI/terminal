@@ -727,7 +727,7 @@ function setPluginAutoUpdate(enabled: boolean): void {
   const was = getState().pluginAutoUpdate
   if (was === enabled) return
   update((state) => (state.pluginAutoUpdate === enabled ? state : { ...state, pluginAutoUpdate: enabled }))
-  if (enabled) void checkInstalledPluginUpdates().catch(() => undefined)
+  if (enabled) void checkInstalledPluginUpdates({ force: true }).catch(() => undefined)
 }
 
 /** The day's cap on work that runs on its own. Checked here, since the renderer only suggests it. */
