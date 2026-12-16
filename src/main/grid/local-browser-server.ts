@@ -39,6 +39,16 @@ export interface LocalBrowserActionResponse {
   width?: number
   height?: number
   bytes?: number
+  result?: unknown
+  resultTruncated?: boolean
+  stepCount?: number
+  completedSteps?: number
+  vars?: Record<string, unknown>
+  signedIn?: boolean
+  alreadySignedIn?: boolean
+  timedOut?: boolean
+  windowClosed?: boolean
+  reason?: string
 }
 
 export interface LocalBrowserApiBackend {
@@ -176,9 +186,18 @@ export async function startLocalBrowserServer(options: {
           return
         }
         const ac = new AbortController()
-        req.once('close', () => ac.abort())
-        const result = await options.backend.executeAction(parsed, ac.signal)
-        sendJson(res, 200, result)
+        // Wait for the response socket to close before writing rather than `req` closing when the POST body finishes.
+        const onClose = (): void => {
+          if (!res.writableEnded) ac.abort()
+        }
+        res.once('close', onClose)
+        if (res.destroyed || res.closed) ac.abort()
+        try {
+          const result = await options.backend.executeAction(parsed, ac.signal)
+          sendJson(res, 200, result)
+        } finally {
+          res.off('close', onClose)
+        }
         return
       }
 
@@ -189,6 +208,9 @@ export async function startLocalBrowserServer(options: {
       sendJson(res, status, { ok: false, error: err instanceof Error ? err.message : String(err) })
     }
   })
+
+  // Long-running actions such as `wait_for_login` enforce their own deadline via `timeoutMs` and `AbortSignal`.
+  server.requestTimeout = 0
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject)

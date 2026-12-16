@@ -49,11 +49,21 @@ import {
   type BrowserPageControl,
 } from '../../shared/grid/browser-interact'
 import {
+  buildLoginProbeScript,
+  buildScriptEvalWrapper,
+  buildScriptWaitProbeScript,
+  capScriptOutputValue,
+  evaluateLoginProgress,
+  isLikelyAuthUrl,
   LOCAL_BROWSER_DOWNLOADS_CAP,
+  LOCAL_BROWSER_SCRIPT_RESULT_MAX_BYTES,
   sanitizeDownloadFilename,
   type BrowserDownloadRecord,
   type LocalBrowserActionRequest,
   type LocalBrowserPanelInfo,
+  type LoginBaseline,
+  type LoginPredicate,
+  type LoginProbeSample,
 } from '../../shared/grid/local-browser-api'
 import type { LocalBrowserActionResponse } from './local-browser-server'
 import { PANEL_TEXT_MAX, panelOf, stepZoom, tileZoom } from '../../shared/grid/grid'
@@ -84,6 +94,9 @@ const ALLOWED_PERMISSIONS = new Set(['fullscreen', 'mediaKeySystem'])
 
 /** Dedicated isolated world for `core/browser` DOM scripts so page scripts never observe helper globals or stacks. */
 const BROWSER_ISOLATED_WORLD_ID = 9001
+
+/** Separate isolated world for caller-supplied `isolated` browser scripts so they cannot touch internal control state. */
+const BROWSER_USER_SCRIPT_WORLD_ID = 9002
 
 function executeInBrowserIsolatedWorld(webContents: WebContents, code: string): Promise<unknown> {
   if (webContents.isDestroyed()) return Promise.resolve(undefined)
@@ -1478,6 +1491,75 @@ function waitAbortable(ms: number, signal?: AbortSignal): Promise<void> {
   })
 }
 
+function withDeadline<T>(promise: Promise<T>, deadlineMs: number, signal: AbortSignal, label: string): Promise<T> {
+  if (signal.aborted) {
+    void promise.catch(() => undefined)
+    return Promise.reject(new Error(`${label} was stopped.`))
+  }
+  const remaining = deadlineMs - Date.now()
+  if (remaining <= 0) {
+    void promise.catch(() => undefined)
+    return Promise.reject(new Error(`${label} timed out.`))
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false
+    const finish = (fn: () => void): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal.removeEventListener('abort', onAbort)
+      fn()
+    }
+    const timer = setTimeout(() => {
+      finish(() => reject(new Error(`${label} timed out.`)))
+    }, remaining)
+    const onAbort = (): void => {
+      finish(() => reject(new Error(`${label} was stopped.`)))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => finish(() => resolve(value)),
+      (err) => finish(() => reject(err)),
+    )
+  })
+}
+
+const NOISE_COOKIE_RE = /^(?:_ga|_gid|_gat|_fbp|_fbc|__cf_bm|cf_clearance|_px|_dd_s|OptanonConsent|amplitude_|mp_)/i
+
+async function cookieSnapshotForUrl(url: string, salt = ''): Promise<{ names: string[]; fingerprint: string }> {
+  if (!url || !isBrowserUrl(url)) return { names: [], fingerprint: '' }
+  try {
+    const cookies = await browserSession().cookies.get({ url })
+    const names = Array.from(new Set(cookies.map((c) => c.name))).sort()
+    const summary = cookies
+      .filter((c) => !NOISE_COOKIE_RE.test(c.name))
+      .map((c) => `${c.name}=${c.value ?? ''}`)
+      .sort()
+      .join('\n')
+    const fingerprint = summary
+      ? crypto.createHash('sha256').update(`${salt}\0${summary}`).digest('hex').slice(0, 16)
+      : ''
+    return { names, fingerprint }
+  } catch {
+    return { names: [], fingerprint: '' }
+  }
+}
+
+function showAndFocusLocalBrowser(ctrl: LocalBrowserController, focusWindow: boolean): void {
+  if (ctrl.win.isDestroyed()) return
+  ctrl.win.show()
+  if (focusWindow) {
+    ctrl.win.focus()
+    if (process.platform === 'darwin') {
+      try {
+        app.focus({ steal: true })
+      } catch {
+        // Ignore focus errors in headless/sandbox environments.
+      }
+    }
+  }
+}
+
 async function waitForViewSettle(view: ManagedBrowserView, waitMs: number, signal?: AbortSignal): Promise<void> {
   const deadline = Date.now() + Math.max(0, waitMs)
   if (view.isLoading()) {
@@ -1724,6 +1806,450 @@ function resolveGridPanelTarget(panelId: string, workspaceId?: string): { worksp
   return { workspaceId: match.workspaceId, panelId: match.panelId }
 }
 
+async function executeLocalBrowserScript(
+  req: Extract<LocalBrowserActionRequest, { kind: 'script' }>,
+  signal: AbortSignal,
+): Promise<LocalBrowserActionResponse> {
+  if (req.panelId) {
+    throw new Error('Script execution is only supported on the dedicated local browser window (omit panelId).')
+  }
+  const ctrl = ensureLocalBrowser()
+  layoutLocalBrowser(ctrl)
+
+  if (req.show) {
+    showAndFocusLocalBrowser(ctrl, true)
+  } else if (ctrl.win.isVisible()) {
+    ctrl.win.hide()
+  }
+
+  const deadline = Date.now() + req.timeoutMs
+  const remainingMs = (): number => Math.max(0, deadline - Date.now())
+
+  if (req.url) {
+    const tab = activeLocalTab(ctrl)
+    await withDeadline(tab.view.loadURL(req.url), deadline, signal, 'Script navigation')
+    await waitForViewSettle(tab.view, Math.min(1_500, remainingMs()), signal)
+  }
+
+  const steps = [...req.steps, ...(req.code ? [{ op: 'eval' as const, code: req.code, world: req.world }] : [])]
+  const vars: Record<string, unknown> = {}
+  let lastResult: unknown = undefined
+  let lastTruncated = false
+  let completedSteps = 0
+
+  for (const step of steps) {
+    if (signal.aborted) throw new Error('Browser script was stopped.')
+    if (Date.now() >= deadline) throw new Error('Browser script timed out.')
+    if (ctrl.win.isDestroyed()) throw new Error('Browser window was closed during script execution.')
+    const tab = activeLocalTab(ctrl)
+
+    switch (step.op) {
+      case 'navigate': {
+        await withDeadline(tab.view.loadURL(step.url), deadline, signal, 'Script navigate step')
+        await waitForViewSettle(tab.view, Math.min(step.waitMs ?? 1_000, remainingMs()), signal)
+        break
+      }
+      case 'click':
+      case 'type':
+      case 'scroll': {
+        if (!tab.view.interact) throw new Error('Browser view does not support interactive input.')
+        await withDeadline(tab.view.interact(step.interaction, signal), deadline, signal, `Script ${step.op} step`)
+        await waitForViewSettle(tab.view, Math.min(step.waitMs ?? 500, remainingMs()), signal)
+        break
+      }
+      case 'press': {
+        if (!tab.view.interact) throw new Error('Browser view does not support interactive input.')
+        await withDeadline(
+          tab.view.interact({ action: 'press', key: step.key }, signal),
+          deadline,
+          signal,
+          'Script press step',
+        )
+        await waitForViewSettle(tab.view, Math.min(step.waitMs ?? 400, remainingMs()), signal)
+        break
+      }
+      case 'wait': {
+        const hasCondition = Boolean(step.selector || step.text || step.urlIncludes)
+        if (step.ms !== undefined && step.ms > 0) {
+          await waitAbortable(Math.min(step.ms, remainingMs()), signal)
+          if (signal.aborted) throw new Error('Browser script was stopped.')
+        }
+        if (hasCondition) {
+          const stepDeadline = Math.min(deadline, Date.now() + (step.timeoutMs ?? 10_000))
+          let matched = false
+          while (!signal.aborted) {
+            if (ctrl.win.isDestroyed()) throw new Error('Browser window was closed during script execution.')
+            const curTab = activeLocalTab(ctrl)
+            const urlOk =
+              !step.urlIncludes || curTab.view.getURL().toLowerCase().includes(step.urlIncludes.toLowerCase())
+            let domOk = true
+            if (urlOk && (step.selector || step.text)) {
+              const rawView = nativeViews.get(curTab.view)
+              if (!rawView || rawView.webContents.isDestroyed()) {
+                domOk = false
+              } else {
+                try {
+                  const probe = (await withDeadline(
+                    executeInBrowserIsolatedWorld(
+                      rawView.webContents,
+                      buildScriptWaitProbeScript({ selector: step.selector, text: step.text }),
+                    ),
+                    stepDeadline,
+                    signal,
+                    'Script wait step',
+                  )) as { selectorMatched?: boolean; textMatched?: boolean } | undefined
+                  domOk =
+                    (!step.selector || probe?.selectorMatched === true) && (!step.text || probe?.textMatched === true)
+                } catch {
+                  if (signal.aborted) throw new Error('Browser script was stopped.')
+                  domOk = false
+                }
+              }
+            }
+            if (urlOk && domOk) {
+              matched = true
+              break
+            }
+            if (Date.now() >= stepDeadline) break
+            await waitAbortable(Math.min(150, Math.max(0, stepDeadline - Date.now())), signal)
+          }
+          if (signal.aborted) throw new Error('Browser script was stopped.')
+          if (!matched) {
+            const parts = [
+              step.urlIncludes ? `urlIncludes=${JSON.stringify(step.urlIncludes)}` : '',
+              step.selector ? `selector=${JSON.stringify(step.selector)}` : '',
+              step.text ? `text=${JSON.stringify(step.text)}` : '',
+            ].filter(Boolean)
+            throw new Error(`Wait step timed out waiting for ${parts.join(', ')}.`)
+          }
+        }
+        break
+      }
+      case 'eval': {
+        const raw = nativeViews.get(tab.view)
+        if (!raw || raw.webContents.isDestroyed()) {
+          throw new Error('Local browser view is not available for script execution.')
+        }
+        const wrapped = buildScriptEvalWrapper(step.code, req.args ?? {}, vars)
+        const evalPromise =
+          step.world === 'isolated'
+            ? raw.webContents.executeJavaScriptInIsolatedWorld(BROWSER_USER_SCRIPT_WORLD_ID, [{ code: wrapped }], true)
+            : raw.webContents.executeJavaScript(wrapped, true)
+        const evalRes = (await withDeadline(evalPromise, deadline, signal, 'Browser script eval')) as
+          | {
+              __jaspersScriptOk?: boolean
+              __jaspersScriptValue?: unknown
+              __jaspersScriptTruncated?: boolean
+              __jaspersScriptError?: string
+            }
+          | undefined
+        if (!evalRes || evalRes.__jaspersScriptOk !== true) {
+          throw new Error(evalRes?.__jaspersScriptError || 'Browser script failed.')
+        }
+        lastResult = evalRes.__jaspersScriptValue
+        lastTruncated = Boolean(evalRes.__jaspersScriptTruncated)
+        if (step.saveAs) {
+          vars[step.saveAs] = lastResult
+        }
+        break
+      }
+      case 'read': {
+        const rawText = (await withDeadline(tab.view.readPageText(), deadline, signal, 'Script read step')) ?? ''
+        const capped = capScriptOutputValue(rawText, LOCAL_BROWSER_SCRIPT_RESULT_MAX_BYTES)
+        lastResult = capped.value
+        lastTruncated = capped.truncated
+        if (step.saveAs) {
+          vars[step.saveAs] = lastResult
+        }
+        break
+      }
+      case 'downloads': {
+        const downloads = listBrowserDownloads(step.limit)
+        lastResult = downloads
+        lastTruncated = false
+        if (step.saveAs) {
+          vars[step.saveAs] = downloads
+        }
+        break
+      }
+    }
+    completedSteps++
+  }
+
+  if (ctrl.win.isDestroyed() || ctrl.tabs.length === 0) {
+    throw new Error('Browser window was closed during script execution.')
+  }
+
+  // Enforce byte bounds in main process so monkey-patched page globals or multiple `saveAs` vars
+  // can never push the serialized HTTP response past downstream 64 KiB bridge buffers.
+  const cappedResult = capScriptOutputValue(lastResult, Math.min(36 * 1024, LOCAL_BROWSER_SCRIPT_RESULT_MAX_BYTES))
+  const finalResult = cappedResult.value
+  const finalTruncated = lastTruncated || cappedResult.truncated
+  let cappedVars: Record<string, unknown> | undefined
+  if (Object.keys(vars).length > 0) {
+    const varsCheck = capScriptOutputValue(vars, 12 * 1024)
+    if (!varsCheck.truncated && typeof varsCheck.value === 'object' && varsCheck.value !== null) {
+      cappedVars = varsCheck.value as Record<string, unknown>
+    }
+  }
+
+  const detail = `Executed ${completedSteps} script step${completedSteps === 1 ? '' : 's'}.`
+  const extra = {
+    stepCount: steps.length,
+    completedSteps,
+    result: finalResult,
+    ...(finalTruncated ? { resultTruncated: true } : {}),
+    ...(cappedVars ? { vars: cappedVars } : {}),
+  }
+  if (req.returnPage) {
+    const snap = await snapshotLocalWindow(ctrl, 'script', detail)
+    return { ...snap, ...extra }
+  }
+  const finalTab = activeLocalTab(ctrl)
+  return {
+    ok: true,
+    target: 'local_window',
+    action: 'script',
+    detail,
+    url: finalTab.view.getURL(),
+    title: finalTab.view.getTitle(),
+    loading: finalTab.view.isLoading(),
+    visible: !ctrl.win.isDestroyed() && ctrl.win.isVisible(),
+    ...extra,
+    downloads: listBrowserDownloads(10),
+  }
+}
+
+function windowClosedLoginResponse(): LocalBrowserActionResponse {
+  return {
+    ok: true,
+    target: 'local_window',
+    action: 'wait_for_login',
+    signedIn: false,
+    windowClosed: true,
+    visible: false,
+    detail: 'Browser window was closed before sign-in finished.',
+  }
+}
+
+async function executeLocalBrowserWaitForLogin(
+  req: Extract<LocalBrowserActionRequest, { kind: 'wait_for_login' }>,
+  signal: AbortSignal,
+): Promise<LocalBrowserActionResponse> {
+  const ctrl = ensureLocalBrowser()
+  layoutLocalBrowser(ctrl)
+  const deadline = Date.now() + req.timeoutMs
+  const cookieSalt = crypto.randomBytes(16).toString('hex')
+  const initialTabIds = new Set(ctrl.tabs.map((t) => t.id))
+
+  if (req.url) {
+    const tab = activeLocalTab(ctrl)
+    await withDeadline(tab.view.loadURL(req.url), deadline, signal, 'Sign-in navigation')
+    await waitForViewSettle(tab.view, Math.min(1_500, Math.max(0, deadline - Date.now())), signal)
+  }
+
+  const hasNewAuthPopupOpen = (): boolean => {
+    if (ctrl.win.isDestroyed() || ctrl.tabs.length === 0) return false
+    const activeTabId = activeLocalTab(ctrl).id
+    return ctrl.tabs.some((t) => t.id !== activeTabId && !initialTabIds.has(t.id) && isLikelyAuthUrl(t.view.getURL()))
+  }
+
+  const probeActiveTab = async (): Promise<LoginProbeSample> => {
+    if (ctrl.win.isDestroyed() || ctrl.tabs.length === 0) {
+      return {
+        url: '',
+        origin: '',
+        loading: true,
+        hasPasswordInput: false,
+        hasOtpInput: false,
+        readySelectorMatched: false,
+        readyTextMatched: false,
+        cookieNamesPresent: [],
+        cookieFingerprint: '',
+      }
+    }
+    const tab = activeLocalTab(ctrl)
+    const url = tab.view.getURL()
+    let origin = ''
+    try {
+      if (url && isBrowserUrl(url)) origin = new URL(url).origin
+    } catch {
+      origin = ''
+    }
+    let loading = tab.view.isLoading()
+    let hasPasswordInput = false
+    let hasOtpInput = false
+    let readySelectorMatched = false
+    let readyTextMatched = false
+    const raw = nativeViews.get(tab.view)
+    if (raw && !raw.webContents.isDestroyed() && isBrowserUrl(url)) {
+      try {
+        const probe = (await withDeadline(
+          executeInBrowserIsolatedWorld(
+            raw.webContents,
+            buildLoginProbeScript({ readySelector: req.readySelector, readyText: req.readyText }),
+          ),
+          Math.min(deadline, Date.now() + 3_000),
+          signal,
+          'Login probe',
+        )) as
+          | {
+              hasPasswordInput?: boolean
+              hasOtpInput?: boolean
+              readySelectorMatched?: boolean
+              readyTextMatched?: boolean
+            }
+          | undefined
+        hasPasswordInput = probe?.hasPasswordInput === true
+        hasOtpInput = probe?.hasOtpInput === true
+        readySelectorMatched = probe?.readySelectorMatched === true
+        readyTextMatched = probe?.readyTextMatched === true
+      } catch {
+        if (signal.aborted) throw new Error('Browser sign-in wait was stopped.')
+        loading = true
+      }
+    }
+    const cookies = await cookieSnapshotForUrl(url, cookieSalt)
+    if (ctrl.win.isDestroyed() || ctrl.tabs.length === 0) {
+      return {
+        url: '',
+        origin: '',
+        loading: true,
+        hasPasswordInput: false,
+        hasOtpInput: false,
+        readySelectorMatched: false,
+        readyTextMatched: false,
+        cookieNamesPresent: [],
+        cookieFingerprint: '',
+      }
+    }
+    return {
+      url,
+      origin,
+      loading,
+      hasPasswordInput,
+      hasOtpInput,
+      readySelectorMatched,
+      readyTextMatched,
+      cookieNamesPresent: cookies.names,
+      cookieFingerprint: cookies.fingerprint,
+    }
+  }
+
+  const initialSample = await probeActiveTab()
+  if (ctrl.win.isDestroyed() || ctrl.tabs.length === 0) {
+    return windowClosedLoginResponse()
+  }
+  const baseline: LoginBaseline = {
+    url: initialSample.url,
+    origin: initialSample.origin,
+    isAuthUrl: isLikelyAuthUrl(initialSample.url),
+    hasPasswordInput: initialSample.hasPasswordInput,
+    hasOtpInput: initialSample.hasOtpInput,
+    cookieFingerprint: initialSample.cookieFingerprint,
+    sawAuthFlow: isLikelyAuthUrl(initialSample.url),
+    sawLoginForm: initialSample.hasPasswordInput || initialSample.hasOtpInput,
+  }
+  const predicate: LoginPredicate = {
+    ...(req.targetUrlIncludes ? { targetUrlIncludes: req.targetUrlIncludes } : {}),
+    ...(req.leaveUrlIncludes ? { leaveUrlIncludes: req.leaveUrlIncludes } : {}),
+    ...(req.readySelector ? { readySelector: req.readySelector } : {}),
+    ...(req.readyText ? { readyText: req.readyText } : {}),
+    ...(req.cookieNames && req.cookieNames.length > 0 ? { cookieNames: req.cookieNames } : {}),
+  }
+  const hasExplicitPredicate = Boolean(
+    req.targetUrlIncludes ||
+    req.leaveUrlIncludes ||
+    req.readySelector ||
+    req.readyText ||
+    (req.cookieNames && req.cookieNames.length > 0),
+  )
+
+  if (req.checkBeforeShow && hasExplicitPredicate && !hasNewAuthPopupOpen()) {
+    const initialEval = evaluateLoginProgress(baseline, initialSample, predicate)
+    if (initialEval.signedIn) {
+      const tab = activeLocalTab(ctrl)
+      return {
+        ok: true,
+        target: 'local_window',
+        action: 'wait_for_login',
+        signedIn: true,
+        alreadySignedIn: true,
+        timedOut: false,
+        visible: !ctrl.win.isDestroyed() && ctrl.win.isVisible(),
+        url: initialSample.url,
+        title: tab.view.getTitle(),
+        reason: initialEval.reason,
+        detail: 'Already signed in.',
+      }
+    }
+  }
+
+  showAndFocusLocalBrowser(ctrl, true)
+
+  let consecutivePasses = 0
+  while (Date.now() < deadline && !signal.aborted) {
+    if (ctrl.win.isDestroyed() || ctrl.tabs.length === 0) {
+      return windowClosedLoginResponse()
+    }
+    const sample = await probeActiveTab()
+    if (ctrl.win.isDestroyed() || ctrl.tabs.length === 0) {
+      return windowClosedLoginResponse()
+    }
+    if (isLikelyAuthUrl(sample.url)) baseline.sawAuthFlow = true
+    if (sample.hasPasswordInput || sample.hasOtpInput) baseline.sawLoginForm = true
+
+    const ev = hasNewAuthPopupOpen()
+      ? { signedIn: false, waitingReason: 'auth_popup_open' }
+      : evaluateLoginProgress(baseline, sample, predicate)
+    if (ev.signedIn) {
+      consecutivePasses++
+      if (consecutivePasses >= 2) {
+        if (req.hideOnSuccess && !ctrl.win.isDestroyed()) {
+          ctrl.win.hide()
+        }
+        const tab = activeLocalTab(ctrl)
+        return {
+          ok: true,
+          target: 'local_window',
+          action: 'wait_for_login',
+          signedIn: true,
+          alreadySignedIn: false,
+          timedOut: false,
+          visible: !ctrl.win.isDestroyed() && ctrl.win.isVisible(),
+          url: sample.url,
+          title: tab.view.getTitle(),
+          reason: ev.reason,
+          detail: req.hideOnSuccess ? 'Sign-in detected and browser window hidden.' : 'Sign-in detected.',
+        }
+      }
+    } else {
+      consecutivePasses = 0
+    }
+    await waitAbortable(Math.min(req.pollMs, Math.max(0, deadline - Date.now())), signal)
+  }
+
+  if (signal.aborted) {
+    throw new Error('Browser sign-in wait was stopped.')
+  }
+  if (ctrl.win.isDestroyed() || ctrl.tabs.length === 0) {
+    return windowClosedLoginResponse()
+  }
+  const finalTab = activeLocalTab(ctrl)
+  return {
+    ok: true,
+    target: 'local_window',
+    action: 'wait_for_login',
+    signedIn: false,
+    alreadySignedIn: false,
+    timedOut: true,
+    visible: !ctrl.win.isDestroyed() && ctrl.win.isVisible(),
+    url: finalTab.view.getURL(),
+    title: finalTab.view.getTitle(),
+    detail: 'Timed out waiting for sign-in.',
+  }
+}
+
 export async function executeLocalBrowserAction(
   req: LocalBrowserActionRequest,
   downloadsDir: string,
@@ -1762,18 +2288,14 @@ export async function executeLocalBrowserAction(
   if (req.kind === 'show') {
     const ctrl = ensureLocalBrowser()
     layoutLocalBrowser(ctrl)
-    ctrl.win.show()
-    if (req.focus) {
-      ctrl.win.focus()
-      if (process.platform === 'darwin') {
-        try {
-          app.focus({ steal: true })
-        } catch {
-          // Ignore focus errors in headless/sandbox environments.
-        }
-      }
-    }
+    showAndFocusLocalBrowser(ctrl, req.focus)
     return snapshotLocalWindow(ctrl, 'show', 'Brought Jaspers Browser window to the front.')
+  }
+  if (req.kind === 'script') {
+    return executeLocalBrowserScript(req, signal)
+  }
+  if (req.kind === 'wait_for_login') {
+    return executeLocalBrowserWaitForLogin(req, signal)
   }
 
   // Optional grid panel targeting when caller specifies an existing `core/browser` panelId/elementId.
