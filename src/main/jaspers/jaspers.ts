@@ -2,6 +2,7 @@ import type { FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js'
 import { shell } from 'electron'
 import { accountPage, accountUrl, gatewayUrl, termsAfterFetch, termsUrl } from '../../shared/app/jaspers'
 import { openLoopback } from '../app/loopback'
+import { bringToFront } from '../grid/windows'
 import { seal, unseal } from '../secrets'
 import { getState, subscribe, update } from '../state'
 import { createSession, pullTerms, type Session } from './session'
@@ -54,7 +55,7 @@ function session(): Session {
     openBrowser: (url) => void shell.openExternal(url),
     fetch,
     now: Date.now,
-    loopback: () => openLoopback(SIGN_IN_TIMEOUT_MS),
+    loopback: () => openLoopback(SIGN_IN_TIMEOUT_MS, { onReturn: bringToFront }),
   })
   return made
 }
@@ -75,6 +76,14 @@ export function accountPageAddress(): string {
 
 export function signIn(): Promise<void> {
   return session().signIn()
+}
+
+export function sendCode(email: string): Promise<void> {
+  return session().sendCode(email)
+}
+
+export function verifyCode(email: string, code: string): Promise<void> {
+  return session().verifyCode(email, code)
 }
 
 export function signOut(): Promise<void> {
