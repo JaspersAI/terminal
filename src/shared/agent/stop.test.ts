@@ -60,6 +60,7 @@ test('a stalled turn in a tool or quiet loop is restated with a smaller-step not
   assert.match(TIMEOUT_NOTE, /set/)
   assert.match(TIMEOUT_NOTE, /old and new/)
   assert.match(TIMEOUT_NOTE, /excel-export\/export-tables/)
+  assert.match(TIMEOUT_NOTE, /export_file/)
   assert.match(TIMEOUT_NOTE, /1 or 2 tables per round with the same filename/)
   assert.match(TIMEOUT_NOTE, /at most once per round/)
   assert.equal(RESTATED_TIMEOUT_MS, 180_000)
