@@ -31,9 +31,11 @@ import { TabBar } from './TabBar'
 import { UpdateBanner } from './UpdateBanner'
 import { UpdateButton } from './UpdateButton'
 import { VoiceBanner } from './VoiceBanner'
+import { taskBadgeSummary } from '../settings/summary'
 
 interface Props {
   onOpenRooms?: () => void
+  onOpenTasks?: () => void
 }
 
 /**
@@ -43,7 +45,7 @@ interface Props {
  * - Middle canvas: the active tab's grid layer, plus the draggable FloatingOrb layer when Orb mode is on.
  * - Bottom bar: the Excel-style TabBar with smooth rounded bottom corners.
  */
-export function Workspace({ onOpenRooms }: Props): ReactElement {
+export function Workspace({ onOpenRooms, onOpenTasks }: Props): ReactElement {
   const app = useAppState()
   const current = currentWorkspace(app)
   const tabs = windowWorkspaces(app)
@@ -72,6 +74,15 @@ export function Workspace({ onOpenRooms }: Props): ReactElement {
     () => roomCounts(app.workspaces, app.loops, app.closedLoops),
     [app.workspaces, app.loops, app.closedLoops],
   )
+  const taskCounts = useMemo(() => taskBadgeSummary(app.tasks, app.taskUnread), [app.tasks, app.taskUnread])
+  const tasksTitle = useMemo(() => {
+    if (taskCounts.total === 0) return 'Open Tasks'
+    const parts = [`${taskCounts.total} ${taskCounts.total === 1 ? 'task' : 'tasks'}`]
+    if (taskCounts.running > 0) parts.push(`${taskCounts.running} running`)
+    if (taskCounts.unread > 0) parts.push(`${taskCounts.unread} unread`)
+    if (taskCounts.failed > 0) parts.push(`${taskCounts.failed} failed`)
+    return parts.join(' · ')
+  }, [taskCounts])
   const totalRooms = counts.total
   const roomsTitle = useMemo(() => {
     if (totalRooms === 0) return 'Open Rooms'
@@ -201,6 +212,31 @@ export function Workspace({ onOpenRooms }: Props): ReactElement {
             >
               <span>Rooms</span>
               {totalRooms > 0 && <span className="tabular-nums text-foreground">{totalRooms}</span>}
+            </button>
+          )}
+          {onOpenTasks && (
+            <button
+              type="button"
+              id="open-tasks-button"
+              aria-label="Open Tasks"
+              title={tasksTitle}
+              onClick={onOpenTasks}
+              className="flex h-6 items-center justify-center gap-1.5 border border-border bg-background px-2.5 text-xs leading-none text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            >
+              <span>Tasks</span>
+              {taskCounts.running > 0 && (
+                <span
+                  aria-label={`${taskCounts.running} running`}
+                  className="h-1.5 w-1.5 animate-pulse bg-foreground"
+                />
+              )}
+              {taskCounts.failed > 0 ? (
+                <span className="tabular-nums text-destructive">{taskCounts.failed}</span>
+              ) : taskCounts.unread > 0 ? (
+                <span className="tabular-nums font-medium text-foreground">{taskCounts.unread}</span>
+              ) : taskCounts.total > 0 ? (
+                <span className="tabular-nums text-foreground">{taskCounts.total}</span>
+              ) : null}
             </button>
           )}
           <UpdateButton />
