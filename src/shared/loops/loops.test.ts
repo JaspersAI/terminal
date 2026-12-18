@@ -597,9 +597,11 @@ test('what a room’s agent is not offered is the window’s, and extension wind
     'open_settings',
     'read_cells',
     'read_room',
+    'read_task_runs',
     'search_rooms',
     'write_cells',
   ])
+  assert.equal(ORCHESTRATOR_TOOLS.includes('read_task_runs'), true)
   for (const removed of ['open_window', 'use_all_screens', 'use_one_screen']) {
     assert.equal(ORCHESTRATOR_TOOLS.includes(removed), false, removed)
     assert.equal(LOOP_EXCLUDED_TOOLS.includes(removed), false, removed)
