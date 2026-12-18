@@ -4,6 +4,7 @@ import { needsJaspersSignIn } from '../../shared/app/jaspers'
 import { MAIN_WINDOW } from '../../shared/grid/windows'
 import { LoopsDialog } from '../components/settings/LoopsDialog'
 import { Settings } from '../components/settings/Settings'
+import { TasksDialog } from '../components/settings/TasksDialog'
 import { EyePrompt } from '../components/workspace/EyePrompt'
 import { SignInPrompt } from '../components/workspace/SignInPrompt'
 import { Workspace } from '../components/workspace/Workspace'
@@ -25,12 +26,14 @@ export function Home({ welcome }: Props): ReactElement {
   // there is no pane without Settings open.
   const [settings, setSettings] = useState<{ pane?: SettingsPane } | null>(null)
   const [loops, setLoops] = useState(false)
+  const [tasksOpen, setTasksOpen] = useState(false)
   const [openedSettingsFromPrompt, setOpenedSettingsFromPrompt] = useState(false)
   const [dismissedSignIn, setDismissedSignIn] = useState(false)
   useEffect(
     () =>
       window.app.onOpenSettings((pane) => {
         setLoops(false)
+        setTasksOpen(false)
         setSettings(isSettingsPane(pane) ? { pane } : {})
       }),
     [],
@@ -40,6 +43,7 @@ export function Home({ welcome }: Props): ReactElement {
     () =>
       onOpenSettingsPane((pane) => {
         setLoops(false)
+        setTasksOpen(false)
         setSettings({ pane })
       }),
     [],
@@ -70,8 +74,20 @@ export function Home({ welcome }: Props): ReactElement {
   }, [welcome, termsAccepted, askSignIn, askEye])
   return (
     <>
-      <div inert={!termsAccepted || settings !== null || loops || askSignIn || askEye} className="contents">
-        <Workspace onOpenRooms={() => setLoops(true)} />
+      <div
+        inert={!termsAccepted || settings !== null || loops || tasksOpen || askSignIn || askEye}
+        className="contents"
+      >
+        <Workspace
+          onOpenRooms={() => {
+            setTasksOpen(false)
+            setLoops(true)
+          }}
+          onOpenTasks={() => {
+            setLoops(false)
+            setTasksOpen(true)
+          }}
+        />
       </div>
       {settings && (
         <Settings
@@ -84,17 +100,19 @@ export function Home({ welcome }: Props): ReactElement {
         />
       )}
       {loops && <LoopsDialog onClose={() => setLoops(false)} />}
-      {!settings && !loops && askSignIn && (
+      {tasksOpen && <TasksDialog onClose={() => setTasksOpen(false)} />}
+      {!settings && !loops && !tasksOpen && askSignIn && (
         <SignInPrompt
           onDismiss={() => setDismissedSignIn(true)}
           onOpenSettings={() => {
             setOpenedSettingsFromPrompt(true)
             setLoops(false)
+            setTasksOpen(false)
             setSettings({})
           }}
         />
       )}
-      {!settings && !loops && askEye && <EyePrompt />}
+      {!settings && !loops && !tasksOpen && askEye && <EyePrompt />}
     </>
   )
 }

@@ -1,7 +1,8 @@
 import { JASPERS } from '../../../shared/llm/providers'
 import { isModelClass, isRoutingEffort } from '../../../shared/agent/model'
+import { roomSharing } from '../../../shared/collab/collab'
 import { canAccessTask, resolveScheduledTaskRoom, resolveUpdatedTaskRoom } from '../../../shared/loops/closed'
-import { loopName } from '../../../shared/loops/loops'
+import { findAnyRoom, loopName } from '../../../shared/loops/loops'
 import { parseSlash, skillUsable } from '../../../shared/skills/skills'
 import {
   checkCommands,
@@ -11,13 +12,19 @@ import {
   scheduleText,
   SHELL_TOOL,
   TASK_PRO_MODE_OFF,
+  taskKindOf,
+  taskObserveOf,
   taskStatus,
+  taskTargetRoomOf,
   type Task,
   type TaskCall,
+  type TaskKind,
+  type TaskObserve,
   type TaskPatch,
 } from '../../../shared/tasks/tasks'
-import { getState } from '../../state'
+import { getState, toPublic } from '../../state'
 import { askUser } from '../../actions'
+import { getTaskMemory, readTaskRuns } from '../../data/store'
 import { extractConfirmTarget } from '../../../shared/plugins/approvals'
 import { approveDestinationsForTask, defaultApprovalDeps } from '../../plugins/approvals'
 import { allSources, getSource } from '../../plugins/registry'
@@ -70,7 +77,9 @@ export function tasksTools(): Tool[] {
   const pro = getState().proMode.enabled
   const hasConfirm = allSources().some((s) => !s.def.internal && s.def.confirm !== undefined)
   if (!pro && !hasConfirm) return TOOLS
-  return TOOLS.map((tool) => (tool.name === 'cancel_task' ? tool : withTaskExtras(tool, pro, hasConfirm)))
+  return TOOLS.map((tool) =>
+    tool.name === 'cancel_task' || tool.name === 'read_task_runs' ? tool : withTaskExtras(tool, pro, hasConfirm),
+  )
 }
 
 function withTaskExtras(tool: Tool, pro: boolean, hasConfirm: boolean): Tool {
@@ -102,11 +111,20 @@ const CLOCK_RULE_SCHEMA = {
   required: ['time', 'timeZone'],
 }
 
+const OBSERVE_SCHEMA = {
+  description:
+    'Which rooms across tabs this task observes: "all" for all open rooms across tabs, "none" for no rooms, or an array of room names/titles like ["room_1", "room_3"]. Defaults to [targetRoom] when targeting a room, else "none".',
+  anyOf: [
+    { type: 'string', enum: ['all', 'none'] },
+    { type: 'array', items: { type: 'string' } },
+  ],
+}
+
 const TOOLS: Tool[] = [
   {
     name: 'schedule_task',
     description:
-      'Schedule work for later, or to repeat: a task that the app runs at its time, whether or not you are asked again, and whichever tab is on screen then. Check existing tasks across tabs in workspace_state first and use update_task or cancel_task instead of scheduling a duplicate for the same room or work. Pass roomId when the task belongs to a room (on any tab) so each run executes and posts strictly inside that room rather than Central. instructions say what to do, as a request to yourself that stands alone: name element ids and what to do with them, since each run starts with no memory of this conversation. A run works on its own, with nobody there: it has none of your tools that wait on the user to answer, approve, or paste something, and it cannot schedule, change, or cancel a task, its own included, so schedule only what can be done without those. Add call for a task that is one tool call you could make right now, such as refresh_element on an element to keep its data current: it then runs without you, and may repeat every few seconds. Without call, each run takes your time, so every is at least 60 seconds. Pair every with on (including until) when repeating during market hours or a daily window so it sleeps outside those hours. Returns the task id and when it first runs.',
+      'Schedule work for later, or to repeat: a task that the app runs at its time, whether or not you are asked again, and whichever tab is on screen then. Every scheduled LLM task executes centrally on a fresh, bounded thread (never polluting Central chat or growing a room thread) with access to read across observed rooms, panels, and SQLite. Check existing tasks across tabs in workspace_state first and use update_task or cancel_task instead of scheduling a duplicate. Pass observe ("all" or ["room_1", "room_2"]) to monitor one, many, or all rooms across tabs, and optional targetRoom/roomId when the task should also update views or log replies inside one specific room. Set watch: true with call, observe, or watchSql to skip the model at zero token cost whenever nothing changed. Add call for a direct tool call (like refresh_element) with no model at all. Pair every with on (including until) for market hours or daily windows. Returns the task id and schedule.',
     parameters: {
       type: 'object',
       properties: {
@@ -114,6 +132,11 @@ const TOOLS: Tool[] = [
           type: 'string',
           description:
             'What the task does, up to 1000 characters: the request each run starts from when there is no call, its label when there is one.',
+        },
+        kind: {
+          type: 'string',
+          enum: ['call', 'ask', 'watch'],
+          description: 'Optional explicit task kind (call, ask, or watch). Derived from call and watch when omitted.',
         },
         at: {
           type: 'string',
@@ -139,7 +162,18 @@ const TOOLS: Tool[] = [
         watch: {
           type: 'boolean',
           description:
-            'With a call: run it every time, but only speak when its answer differs from last time. A quiet run costs nothing and shows nothing. instructions then say what to do when it does change; the difference is put in front of them.',
+            'Zero-token change gate: with call, observe, or watchSql, checks deterministically each interval and only wakes the model when something changed.',
+        },
+        observe: OBSERVE_SCHEMA,
+        watchSql: {
+          type: 'string',
+          description:
+            'Optional read-only SQLite SELECT query watched deterministically before waking the model (implies watch when watch is omitted or true).',
+        },
+        cooldown: {
+          type: 'integer',
+          minimum: 0,
+          description: 'Optional minimum seconds between model invocations for a room or SQL watch (default 60).',
         },
         model: {
           type: 'string',
@@ -150,21 +184,26 @@ const TOOLS: Tool[] = [
           type: 'string',
           enum: ['fast', 'main'],
           description:
-            'Model class for standalone scheduled tasks (default fast for routine checks/watches; main for multi-step analysis). Room-affiliated tasks inherit their room modelClass.',
+            'Model class for scheduled LLM tasks (default fast for routine checks/watches; main for multi-step analysis). Tasks with a target room inherit that room modelClass when omitted.',
         },
         effort: {
           type: 'string',
           enum: ['low', 'medium', 'high'],
-          description: 'Reasoning effort for standalone scheduled tasks (default low for fast watches).',
+          description: 'Reasoning effort for scheduled LLM tasks (default low for fast watches).',
+        },
+        targetRoom: {
+          type: 'string',
+          description:
+            'Optional single target room (like room_3) whose views this task may edit and whose visible log receives its replies.',
         },
         roomId: {
           type: 'string',
           description:
-            'Optional target room (like room_3) this task belongs to. Automatically populated with the current room when scheduled from inside a room. When affiliated with a room, each run executes and posts strictly inside that room rather than Central.',
+            'Alias for targetRoom (like room_3). Automatically populated with the current room when scheduled from inside a room.',
         },
         room: {
           type: 'string',
-          description: 'Alias for roomId, like room_3.',
+          description: 'Alias for targetRoom, like room_3.',
         },
       },
       required: ['instructions'],
@@ -173,17 +212,31 @@ const TOOLS: Tool[] = [
       // Everything about the task is read and checked before the user is asked anything, so a
       // script is never approved for a task that is then refused for its schedule.
       const instructions = asTaskInstructions(input.instructions, context)
-      const { workspaceId, roomId } = resolveScheduledRoom(input.roomId ?? input.room, context)
+      const { workspaceId, roomId } = resolveScheduledRoom(input.targetRoom ?? input.roomId ?? input.room, context)
+      const observe = resolveObserveInput(input.observe, context, roomId)
+      assertSharedRoomObserveSafety(workspaceId, roomId, observe)
+      const watchSql = optional(input.watchSql, (v) => (typeof v === 'string' ? v.trim() : '')) || null
+      const kind = asTaskKindInput(input.kind)
+      const speak: 'always' | 'changed' =
+        kind === 'watch' || input.watch === true || (kind === undefined && watchSql !== null && input.watch !== false)
+          ? 'changed'
+          : 'always'
       const modelClass = isModelClass(input.modelClass) ? input.modelClass : undefined
       const effort = isRoutingEffort(input.effort) ? input.effort : undefined
+      const cooldownMs =
+        input.cooldown !== undefined && input.cooldown !== null ? asSeconds(input.cooldown, 'cooldown') * 1000 : null
       const draft = {
         workspaceId,
-        ...(roomId ? { roomId } : {}),
+        ...(kind ? { kind } : {}),
+        ...(observe !== undefined ? { observe } : {}),
+        ...(roomId ? { targetRoomId: roomId, roomId } : {}),
+        ...(watchSql ? { watchSql } : {}),
+        ...(cooldownMs !== null ? { cooldownMs } : {}),
         instructions,
         executeAt: whenOf(input.at, input.in, Date.now()),
         every: secondsOf(input.every),
         at: ruleOf(input.on),
-        speak: input.watch === true ? ('changed' as const) : ('always' as const),
+        speak,
         call: optional(input.call, asCall) ?? null,
         model: getState().llm?.providerId === JASPERS ? null : (optional(input.model, asPathString) ?? null),
         ...(modelClass ? { modelClass } : {}),
@@ -208,24 +261,31 @@ const TOOLS: Tool[] = [
   {
     name: 'update_task',
     description:
-      'Change a scheduled task: its instructions, target room (roomId, or an empty string to unbind), when it runs next (at or in), how often (every, in seconds; 0 for once), its local-time rule or daily window (on), its call, or enabled false to pause it and true to resume it. Only what you give changes.',
+      'Change a scheduled task: its instructions, kind, observed rooms (observe), target room (targetRoom/roomId, or empty string to clear), watchSql, cooldown, schedule (at/in/every/on), call, watch flag, or enabled (false to pause, true to resume). Only what you give changes.',
     parameters: {
       type: 'object',
       properties: {
         taskId: TASK_ID,
         instructions: { type: 'string' },
+        kind: { type: 'string', enum: ['call', 'ask', 'watch'] },
+        observe: OBSERVE_SCHEMA,
+        watchSql: { type: 'string', description: 'Read-only SELECT query to watch, or empty string to clear.' },
+        cooldown: { type: 'integer', minimum: 0, description: 'Minimum seconds between model calls for a watch.' },
+        targetRoom: {
+          type: 'string',
+          description: 'Target room (like room_3) for view updates/logging, or empty string to clear.',
+        },
         roomId: {
           type: 'string',
-          description:
-            'Target room (like room_3) this task belongs to, or an empty string to unbind it from a room so it reports to Central.',
+          description: 'Alias for targetRoom (like room_3), or empty string to clear.',
         },
-        room: { type: 'string', description: 'Alias for roomId, like room_3.' },
+        room: { type: 'string', description: 'Alias for targetRoom, like room_3.' },
         at: { type: 'string', description: 'An ISO 8601 date-time with an offset.' },
         in: { type: 'integer', minimum: 0, description: 'Seconds from now.' },
         every: { type: 'integer', minimum: 0, description: 'Seconds between runs; 0 for once.' },
         on: { ...CLOCK_RULE_SCHEMA, description: `${CLOCK_RULE_SCHEMA.description} Without until, replaces every.` },
         call: TASK_CALL,
-        watch: { type: 'boolean', description: 'Whether it speaks only when its call answers differently.' },
+        watch: { type: 'boolean', description: 'Whether it speaks only when what it watches changed.' },
         model: {
           type: 'string',
           description:
@@ -234,12 +294,12 @@ const TOOLS: Tool[] = [
         modelClass: {
           type: 'string',
           enum: ['fast', 'main'],
-          description: 'Model class for standalone scheduled tasks (fast or main).',
+          description: 'Model class for scheduled LLM tasks (fast or main).',
         },
         effort: {
           type: 'string',
           enum: ['low', 'medium', 'high'],
-          description: 'Reasoning effort for standalone scheduled tasks (low, medium, or high).',
+          description: 'Reasoning effort for scheduled LLM tasks (low, medium, or high).',
         },
         enabled: { type: 'boolean' },
       },
@@ -251,11 +311,34 @@ const TOOLS: Tool[] = [
       const existing = accessibleTask(id, context)
       const patch: TaskPatch = {}
       if (given(input.instructions)) patch.instructions = asTaskInstructions(input.instructions, context)
-      if (input.roomId !== undefined || input.room !== undefined) {
-        const rawRoom = input.roomId !== undefined ? input.roomId : input.room
+      const kind = asTaskKindInput(input.kind)
+      if (kind) patch.kind = kind
+      let nextTargetRoom: string | undefined = taskTargetRoomOf(existing)
+      let nextWorkspaceId = existing.workspaceId
+      if (input.targetRoom !== undefined || input.roomId !== undefined || input.room !== undefined) {
+        const rawRoom =
+          input.targetRoom !== undefined ? input.targetRoom : input.roomId !== undefined ? input.roomId : input.room
         const updatedRoom = resolveUpdatedRoom(rawRoom, context)
+        patch.targetRoomId = updatedRoom.roomId
         patch.roomId = updatedRoom.roomId
-        if (updatedRoom.workspaceId) patch.workspaceId = updatedRoom.workspaceId
+        nextTargetRoom = updatedRoom.roomId ?? undefined
+        if (updatedRoom.workspaceId) {
+          patch.workspaceId = updatedRoom.workspaceId
+          nextWorkspaceId = updatedRoom.workspaceId
+        }
+      }
+      if (input.observe !== undefined) {
+        const obs = resolveObserveInput(input.observe, context, nextTargetRoom)
+        patch.observe = obs ?? null
+      }
+      const effectiveObserve =
+        patch.observe !== undefined ? (patch.observe ?? { kind: 'none' }) : taskObserveOf(existing)
+      assertSharedRoomObserveSafety(nextWorkspaceId, nextTargetRoom, effectiveObserve)
+      if (input.watchSql !== undefined) {
+        patch.watchSql = typeof input.watchSql === 'string' && input.watchSql.trim() ? input.watchSql.trim() : null
+      }
+      if (input.cooldown !== undefined) {
+        patch.cooldownMs = input.cooldown === null ? null : asSeconds(input.cooldown, 'cooldown') * 1000
       }
       if (given(input.at) || given(input.in)) patch.executeAt = whenOf(input.at, input.in, now)
       if (given(input.every)) patch.every = secondsOf(input.every)
@@ -299,6 +382,68 @@ const TOOLS: Tool[] = [
       accessibleTask(id, context)
       cancelTask(id)
       return JSON.stringify({ cancelled: id })
+    },
+  },
+  {
+    name: 'read_task_runs',
+    readsOnly: true,
+    description:
+      'Reads full persisted run logs (results, citations, steps, observed rooms, errors, token counts) and working-memory note for one scheduled task or across all tasks from SQLite. Call this when the user asks what a scheduled task found, why it failed, or what its recent runs reported.',
+    parameters: {
+      type: 'object',
+      properties: {
+        taskId: {
+          type: 'string',
+          description: 'Optional task id like t2. Omit to read recent runs across all tasks.',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 50,
+          description: 'Maximum runs to return, newest first (default 10, max 50).',
+        },
+        includeUnchanged: {
+          type: 'boolean',
+          description: 'Include zero-token unchanged watch ticks (default false).',
+        },
+        onlyFailures: {
+          type: 'boolean',
+          description: 'Return only failed runs (default false).',
+        },
+      },
+    },
+    async run(input) {
+      const taskId = given(input.taskId) ? asTaskId(input.taskId) : undefined
+      const limit =
+        typeof input.limit === 'number' && Number.isInteger(input.limit) ? Math.max(1, Math.min(input.limit, 50)) : 10
+      const runs = await readTaskRuns({
+        ...(taskId ? { taskId } : {}),
+        limit,
+        includeUnchanged: input.includeUnchanged === true,
+        onlyFailures: input.onlyFailures === true,
+      })
+      const memory = taskId ? await getTaskMemory(taskId) : null
+      const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone
+      return JSON.stringify({
+        ...(taskId ? { taskId } : {}),
+        ...(memory?.note ? { workingMemoryNote: memory.note } : {}),
+        runs: runs.map((one) => ({
+          id: one.id,
+          taskId: one.taskId,
+          at: formatLocal(one.at, timeZone),
+          ms: one.ms,
+          ok: one.ok,
+          status: one.status,
+          changed: one.changed,
+          observedRooms: one.observedRooms.map((r) => (/^f\d+$/.test(r) ? loopName(r) : r)),
+          result: one.result,
+          ...(one.citations?.length ? { citations: one.citations } : {}),
+          ...(one.steps?.length ? { steps: one.steps } : {}),
+          ...(one.error ? { error: one.error } : {}),
+          inputTokens: one.inputTokens,
+          outputTokens: one.outputTokens,
+        })),
+      })
     },
   },
 ]
@@ -442,18 +587,93 @@ function taskShown(task: Task): Record<string, unknown> {
   const state = getState()
   const tab = state.workspaces.find((w) => w.id === task.workspaceId)?.name ?? null
   const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone
+  const target = taskTargetRoomOf(task)
+  const observe = taskObserveOf(task)
   return {
     taskId: task.id,
+    kind: taskKindOf(task),
     tab,
-    roomId: task.roomId ? loopName(task.roomId) : null,
+    targetRoom: target ? loopName(target) : null,
+    roomId: target ? loopName(target) : null,
+    observe:
+      observe.kind === 'all_rooms'
+        ? 'all'
+        : observe.kind === 'rooms'
+          ? observe.roomIds.map((r) => loopName(r))
+          : 'none',
+    ...(task.watchSql ? { watchSql: task.watchSql } : {}),
     status: taskStatus(task),
     nextAt: task.nextAt === null ? null : formatLocal(task.nextAt, timeZone),
     every: scheduleText(task),
     at: task.at,
-    watch: task.speak === 'changed',
+    watch: taskKindOf(task) === 'watch',
     model: task.model,
     call: task.call,
     ...(task.commands.length ? { commands: task.commands } : {}),
+  }
+}
+
+function asTaskKindInput(raw: unknown): TaskKind | undefined {
+  return raw === 'call' || raw === 'ask' || raw === 'watch' ? raw : undefined
+}
+
+function resolveObserveInput(raw: unknown, context: ToolContext, targetRoomId?: string): TaskObserve | undefined {
+  if (raw === undefined) return undefined
+  if (context.loop !== undefined) {
+    // An isolated room agent can only observe its own room.
+    return { kind: 'rooms', roomIds: [context.loop] }
+  }
+  const value = unstring(raw)
+  if (value === null || value === '' || value === 'none') return { kind: 'none' }
+  if (value === 'all' || value === 'all_rooms') return { kind: 'all_rooms' }
+  if (typeof value === 'string') {
+    const found = findAnyRoom(toPublic(getState()), context.workspaceId, value)
+    return { kind: 'rooms', roomIds: [found.loop.id] }
+  }
+  if (Array.isArray(value)) {
+    const pub = toPublic(getState())
+    const ids: string[] = []
+    for (const item of value) {
+      if (typeof item !== 'string' || !item.trim()) continue
+      const found = findAnyRoom(pub, context.workspaceId, item)
+      if (!ids.includes(found.loop.id)) ids.push(found.loop.id)
+    }
+    return ids.length > 0 ? { kind: 'rooms', roomIds: ids } : { kind: 'none' }
+  }
+  if (isRecord(value) && typeof value.kind === 'string') {
+    if (value.kind === 'none') return { kind: 'none' }
+    if (value.kind === 'all_rooms') return { kind: 'all_rooms' }
+    if (value.kind === 'rooms' && Array.isArray(value.roomIds)) {
+      return resolveObserveInput(value.roomIds, context, targetRoomId)
+    }
+  }
+  throw new Error('observe must be "all", "none", or an array of room names like ["room_1", "room_2"].')
+}
+
+/**
+ * Shared-room privacy guard: a task that writes or logs into a shared room cannot observe other
+ * rooms, preventing private-room findings from leaking to teammates over collaboration.
+ */
+function assertSharedRoomObserveSafety(
+  workspaceId: string,
+  targetRoomId: string | undefined,
+  observe: TaskObserve | undefined,
+): void {
+  if (!targetRoomId || !observe) return
+  const state = getState()
+  const ws = state.workspaces.find((w) => w.id === workspaceId)
+  const record =
+    state.loops[workspaceId]?.list.find((l) => l.id === targetRoomId) ??
+    state.loops[workspaceId]?.closed?.find((c) => c.loop.id === targetRoomId)?.loop
+  if (!record) return
+  const shared = roomSharing(state.collab, ws, record) !== null
+  if (!shared) return
+  const crossesRooms =
+    observe.kind === 'all_rooms' || (observe.kind === 'rooms' && observe.roomIds.some((id) => id !== targetRoomId))
+  if (crossesRooms) {
+    throw new Error(
+      `${loopName(targetRoomId)} is shared with teammates, so a task targeting it can only observe ${loopName(targetRoomId)} (never private rooms or all rooms).`,
+    )
   }
 }
 

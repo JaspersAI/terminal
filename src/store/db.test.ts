@@ -423,7 +423,7 @@ test('a file written before the chat was kept gains it rather than being remade'
   again.close()
 })
 
-test('a file 0.2.20 to 0.2.22 stamped 7 opens at 8, and one from before gains the column they added', () => {
+test('a file 0.2.20 to 0.2.22 stamped 7 opens at 9, and one from before gains the column they added', () => {
   const { store: db, file } = store()
   db.close()
   const raw = new DatabaseSync(file)
@@ -445,7 +445,7 @@ test('a file 0.2.20 to 0.2.22 stamped 7 opens at 8, and one from before gains th
   const read = new DatabaseSync(file)
   const columns = read.prepare('pragma table_info(exchanges)').all() as { name: string }[]
   assert.ok(columns.some((one) => one.name === 'session'))
-  assert.equal((read.prepare('pragma user_version').get() as { user_version: number }).user_version, 8)
+  assert.equal((read.prepare('pragma user_version').get() as { user_version: number }).user_version, 9)
   read.close()
 
   // Opened again, as the file this left is.
@@ -469,7 +469,7 @@ test('a chat that is forgotten leaves nothing behind, and another chat keeps wha
   db.close()
 })
 
-test('a file stamped 7 opens at 8 with every thread and exchange where it was', () => {
+test('a file stamped 7 opens at 9 with every thread and exchange where it was', () => {
   const { store: db, file } = store()
   db.close()
   const raw = new DatabaseSync(file)
@@ -503,7 +503,7 @@ test('a file stamped 7 opens at 8 with every thread and exchange where it was', 
   )
   again.close()
   const read = new DatabaseSync(file)
-  assert.equal((read.prepare('pragma user_version').get() as { user_version: number }).user_version, 8)
+  assert.equal((read.prepare('pragma user_version').get() as { user_version: number }).user_version, 9)
   const names = (table: string): string[] =>
     (read.prepare(`pragma table_info(${table})`).all() as { name: string }[]).map((one) => one.name)
   assert.ok(names('threads').includes('chat') && !names('threads').includes('workspace'))
@@ -778,4 +778,160 @@ test('centralExchanges reads central and legacy workspace exchanges in chronolog
   assert.notEqual(db.loadThread('sessions:log'), null)
   assert.notEqual(db.loadThread('ws-legacy-1/f1'), null)
   db.close()
+})
+
+test('task_runs and task_state persist full runs, working memory, unread counts, and forgetTask cleans up', () => {
+  const { store: db, file } = store()
+  const cite = { id: 'c1', title: 'AAPL 10-Q', url: 'https://www.sec.gov/aapl', quote: 'Revenue grew 9%.' }
+  const firstId = db.recordTaskRun({
+    taskId: 't1',
+    at: 1000,
+    ms: 420,
+    ok: true,
+    status: 'ok',
+    changed: true,
+    observedRooms: ['f1', 'f2'],
+    result: 'AAPL beat estimates.[^c1]',
+    citations: [cite],
+    steps: ['read_room: room_1', 'read_room: room_2'],
+    inputTokens: 1200,
+    outputTokens: 180,
+  })
+  db.recordTaskRun({
+    taskId: 't1',
+    at: 2000,
+    ms: 15,
+    ok: true,
+    status: 'unchanged',
+    changed: false,
+    observedRooms: ['f1', 'f2'],
+    result: 'unchanged',
+    inputTokens: 0,
+    outputTokens: 0,
+  })
+  const failId = db.recordTaskRun({
+    taskId: 't1',
+    at: 3000,
+    ms: 110,
+    ok: false,
+    status: 'failed',
+    changed: false,
+    observedRooms: ['f1'],
+    result: 'Provider timeout',
+    error: 'Provider timeout',
+    inputTokens: 500,
+    outputTokens: 0,
+  })
+  assert.ok(failId > firstId)
+
+  // Default excludes unchanged; includeUnchanged returns all 3 newest first; onlyFailures returns 1.
+  const spoken = db.taskRuns({ taskId: 't1' })
+  assert.equal(spoken.length, 2)
+  assert.equal(spoken[0]!.id, failId)
+  assert.equal(spoken[1]!.id, firstId)
+  assert.deepEqual(spoken[1]!.citations, [cite])
+  assert.deepEqual(spoken[1]!.observedRooms, ['f1', 'f2'])
+  assert.equal(db.taskRuns({ taskId: 't1', includeUnchanged: true }).length, 3)
+  assert.equal(db.taskRuns({ taskId: 't1', onlyFailures: true }).length, 1)
+  // Pagination before failId returns only firstId when unchanged excluded.
+  assert.deepEqual(
+    db.taskRuns({ taskId: 't1', before: failId }).map((r) => r.id),
+    [firstId],
+  )
+
+  // Unread counts include spoken ok + failed runs, excluding unchanged.
+  assert.deepEqual(db.taskUnreadCounts(), { t1: 2 })
+  assert.deepEqual(db.markTaskRead('t1', 3000), {})
+
+  // Working-memory note is clamped and clearable without losing lastReadAt/lastModelAt.
+  const saved = db.saveTaskState({
+    taskId: 't1',
+    updatedAt: 3100,
+    note: 'x'.repeat(2500),
+    lastAlertHash: 'abc',
+    lastModelAt: 3000,
+  })
+  assert.equal(saved.note.length, 2000)
+  assert.equal(saved.lastReadAt, 3000)
+  assert.equal(saved.lastModelAt, 3000)
+
+  const cleared = db.clearTaskNote('t1', 3200)
+  assert.equal(cleared.note, '')
+  assert.equal(cleared.lastReadAt, 3000)
+  assert.equal(cleared.lastModelAt, 3000)
+
+  // Bound per-task history to 100 runs.
+  for (let i = 0; i < 120; i++) {
+    db.recordTaskRun({
+      taskId: 't2',
+      at: 4000 + i,
+      ms: 10,
+      ok: true,
+      status: 'ok',
+      changed: false,
+      observedRooms: [],
+      result: `run ${i}`,
+      inputTokens: 100,
+      outputTokens: 20,
+    })
+  }
+  assert.equal(db.taskRuns({ taskId: 't2', limit: 200, includeUnchanged: true }).length, 100)
+
+  // Reopen confirms persistence across restarts, and forgetTask removes runs, state, and watches.
+  db.commitWatch({ task: 't1', at: 3300, text: 'snap-1' })
+  assert.equal(db.readWatch('t1')?.text, 'snap-1')
+  db.close()
+
+  const reopened = openStore(file)
+  assert.equal(reopened.taskRuns({ taskId: 't1', includeUnchanged: true }).length, 3)
+  assert.equal(reopened.getTaskState('t1')?.lastReadAt, 3000)
+  assert.equal(reopened.readWatch('t1')?.text, 'snap-1')
+
+  reopened.forgetTask('t1')
+  assert.deepEqual(reopened.taskRuns({ taskId: 't1', includeUnchanged: true }), [])
+  assert.equal(reopened.getTaskState('t1'), null)
+  assert.equal(reopened.readWatch('t1'), null)
+  reopened.close()
+})
+
+test('readWatch does not mutate baselines until commitWatch, and latestNonTaskExchangeId ignores task exchanges', () => {
+  const { store: db } = store()
+  assert.equal(db.readWatch('t5'), null)
+  assert.equal(db.readWatch('t5'), null)
+  db.commitWatch({ task: 't5', at: 100, text: 'baseline-a' })
+  assert.equal(db.readWatch('t5')?.text, 'baseline-a')
+  db.commitWatch({ task: 't5', at: 200, text: 'baseline-b' })
+  assert.equal(db.readWatch('t5')?.text, 'baseline-b')
+
+  assert.equal(db.latestNonTaskExchangeId('ws-1/f1'), 0)
+  const userId = db.fileExchange('ws-1/f1', 1000, { question: 'hi', answer: 'hello' })
+  db.fileExchange('ws-1/f1', 2000, { question: '[Scheduled task t5]', answer: 'update', task: 't5' })
+  assert.equal(db.latestNonTaskExchangeId('ws-1/f1'), userId)
+  db.close()
+})
+
+test('a v8 store migrates cleanly to v9 with task_runs and task_state tables', () => {
+  const { store: db, file } = store()
+  db.record(run())
+  db.close()
+  const raw = new DatabaseSync(file)
+  raw.exec('drop table task_runs; drop table task_state; pragma user_version = 8;')
+  raw.close()
+
+  const migrated = openStore(file)
+  assert.equal(migrated.query({ sql: 'select count(*) from runs' }).rows[0]![0], 1)
+  migrated.recordTaskRun({
+    taskId: 't9',
+    at: 500,
+    ms: 50,
+    ok: true,
+    status: 'ok',
+    changed: false,
+    observedRooms: [],
+    result: 'after v9 migration',
+    inputTokens: 10,
+    outputTokens: 5,
+  })
+  assert.equal(migrated.taskRuns({ taskId: 't9' }).length, 1)
+  migrated.close()
 })

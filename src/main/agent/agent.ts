@@ -1,5 +1,6 @@
 import { READ_AGAIN, startOf } from '../../shared/agent/aside'
 import { dayOf, overBudget, weightedTaskTokens } from '../../shared/agent/budget'
+import type { Citation } from '../../shared/agent/citations'
 import { portable } from '../../shared/agent/history'
 import { shouldEscalateFastRun } from '../../shared/agent/model'
 import {
@@ -31,7 +32,7 @@ import type { Tool, ToolContext } from './tools/types'
 import { runCalls } from './utils/calls'
 import { asRun } from './utils/record'
 import { request } from './utils/request'
-import { emit, Stopped, telling, type Live } from './utils/runs'
+import { emit, stepsOf, Stopped, telling, type Live } from './utils/runs'
 import { budget, type LlmConfig } from './utils/settings'
 import { threadKey } from './threads'
 import { citedBy, mend, offered, putAway, restate, sentOf, shorten, userLine } from './utils/thread'
@@ -92,6 +93,19 @@ export interface Request {
   lowEffortFirstRound?: boolean
   /** The rounds of tool calls it gets, where the usual number is too few: a build is many short steps. */
   rounds?: number
+  /** Characters of tool answers kept whole in front of the model at once (defaults to WHOLE_MAX). */
+  wholeMax?: number
+  /** Soft per-run token ceiling (input + output); once reached, transitions to one tool-free final answer round. */
+  maxRunTokens?: number
+  /** Receives final token usage, round count, limit status, citations, and recorded steps when the run ends. */
+  onUsage?: (summary: {
+    input: number
+    output: number
+    rounds: number
+    hitLimit: boolean
+    citations: Citation[]
+    steps: string[]
+  }) => void
   /**
    * Called when the run ends on the round past its last: it used every round it gets, so its end was
    * not its own choice. For whoever has to tell a run that finished from one that ran out.
@@ -135,6 +149,9 @@ async function loop({
   maxTokens,
   lowEffortFirstRound = false,
   rounds: limit = MAX_ROUNDS,
+  wholeMax,
+  maxRunTokens,
+  onUsage,
   outOfRounds,
   added,
   keep,
@@ -178,6 +195,8 @@ async function loop({
   let mends = 0
   let cuts = 0
   let refusals = 0
+  let hitLimit = false
+  let finalCitations: Citation[] = []
 
   try {
     // One round past the last is for the answer alone: the model is told the round before that its
@@ -201,9 +220,19 @@ async function loop({
       emit({ kind: 'round', runId: entry.runId, round })
 
       // What the rounds so far brought may be more than the request keeps whole in front of its model.
-      putAway(history, sending, log)
-      const available = offered(tools(), history)
-      const spent = round > most
+      putAway(history, sending, log, wholeMax)
+      const tokenLimitHit = maxRunTokens !== undefined && cost.input + cost.output >= maxRunTokens
+      const spent = round > most || tokenLimitHit
+      if (tokenLimitHit) {
+        hitLimit = true
+        const last = history[history.length - 1]
+        if (last?.role === 'tool') {
+          const note =
+            'Per-run token limit reached. Answer concisely now with what you have found so far; no more tool calls are available.'
+          history[history.length - 1] = { ...last, context: last.context ? `${last.context}\n${note}` : note }
+        }
+      }
+      const available = spent ? [] : offered(tools(), history)
       const partial = entry.origin !== 'task' && canCompletePartially(round, quiet, history, sending.asked)
       const roundTimeoutMs = cuts > 0 ? RESTATED_TIMEOUT_MS : undefined
       const finishPartial = (text: string): string => {
@@ -363,6 +392,7 @@ async function loop({
         const text = [reply.text, note].filter(Boolean).join('\n\n')
         // The sources it cites stay on the turn, so the chat shows them again after a restart.
         const citations = citedBy(text, history, context.workspaceId)
+        finalCitations = citations
         const sources = citations.length > 0 ? { citations } : {}
         history.push(
           dangling
@@ -378,7 +408,10 @@ async function loop({
         if (unsent) emit({ kind: 'text', runId: entry.runId, delta: unsent })
         // After the last of the words, so the marks land on a reply that is whole.
         if (citations.length > 0 && !quiet) emit({ kind: 'citations', runId: entry.runId, citations })
-        if (spent) outOfRounds?.()
+        if (spent) {
+          hitLimit = true
+          outOfRounds?.()
+        }
         return text
       }
       const earlierTurns = history.slice()
@@ -457,5 +490,13 @@ async function loop({
         rounds,
       })
     }
+    onUsage?.({
+      input: cost.input,
+      output: cost.output,
+      rounds,
+      hitLimit,
+      citations: finalCitations,
+      steps: stepsOf(entry.runId),
+    })
   }
 }

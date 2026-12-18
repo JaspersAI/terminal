@@ -14,6 +14,7 @@ import type { SkillInstallRequest, SkillPrepareResult } from '../shared/skills/s
 import type { SkillFile } from '../shared/skills/skills'
 import type { Action, AppState, OnboardingAction } from '../shared/state'
 import type { QueryResult, StoreStats } from '../shared/data/store'
+import type { StoredTaskRun, TaskMemoryState, TaskRunQuery } from '../shared/tasks/runs'
 import type { Exchange } from '../shared/agent/transcript'
 import type { Note } from '../shared/app/eye-events'
 import { MAIN_WINDOW, WINDOWS_MAX } from '../shared/grid/windows'
@@ -216,6 +217,11 @@ const api = {
   inbox: {
     list: (limit?: number): Promise<{ id: number; at: number; source: string; text: string; read: boolean }[]> =>
       ipcRenderer.invoke('inbox:list', limit),
+  },
+  /** Scheduled-task run logs and working memory from SQLite. Unread counts ride the state tree. */
+  tasks: {
+    runs: (query?: TaskRunQuery): Promise<StoredTaskRun[]> => ipcRenderer.invoke('tasks:runs', query ?? {}),
+    state: (taskId: string): Promise<TaskMemoryState | null> => ipcRenderer.invoke('tasks:state', taskId),
   },
   /** Connections the user adds here, which the app writes as a plugin folder of their own. */
   connections: {
