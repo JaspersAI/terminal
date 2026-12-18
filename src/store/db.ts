@@ -2,6 +2,7 @@ import { DatabaseSync, type StatementSync } from 'node:sqlite'
 import { createHash } from 'node:crypto'
 import { chmodSync, mkdirSync, statSync } from 'node:fs'
 import path from 'node:path'
+import type { Citation } from '../shared/agent/citations.ts'
 import type { Exchange } from '../shared/agent/transcript.ts'
 import {
   checkQuery,
@@ -13,6 +14,16 @@ import {
   type RunRecord,
   type StoreStats,
 } from '../shared/data/store.ts'
+import {
+  normalizeTaskNote,
+  TASK_RUNS_PER_TASK_MAX,
+  TASK_RUNS_READ_MAX,
+  type NewTaskRun,
+  type StoredTaskRun,
+  type TaskMemoryState,
+  type TaskRunQuery,
+  type TaskRunStatus,
+} from '../shared/tasks/runs.ts'
 
 // The store itself: one SQLite file holding every run of every source, and the two ways to read it
 // back. All of the logic is here so it can be opened on a temp file in a test; the process around
@@ -21,7 +32,7 @@ import {
 /** Raised when the file on disk was written by a newer version of the app. */
 export class StoreVersionError extends Error {}
 
-const VERSION = 8
+const VERSION = 9
 /** How many runs of the same `(source, args_hash)` or `source` are kept, so short refresh intervals do not grow without bound. */
 const RUNS_PER_CALL_MAX = 20
 const RUNS_PER_SOURCE_MAX = 100
@@ -120,6 +131,46 @@ create index if not exists exchanges_session on exchanges(session, id desc);
 `
 
 /**
+ * Full execution log for scheduled tasks: results, citations, steps, observed rooms, duration,
+ * status, and token usage. Stored here rather than in `tasks.json` or `exchanges` so Central's
+ * interactive log stays clean and task history survives restarts without bloating pushed state.
+ */
+const TASK_RUNS = `
+create table if not exists task_runs (
+  id integer primary key,
+  task_id text not null,
+  at integer not null,
+  ms integer not null,
+  ok integer not null,
+  status text not null,
+  changed integer not null default 0,
+  observed_rooms text not null default '[]',
+  result text not null default '',
+  citations text,
+  steps text,
+  error text,
+  input_tokens integer not null default 0,
+  output_tokens integer not null default 0
+);
+create index if not exists task_runs_task on task_runs(task_id, id desc);
+create index if not exists task_runs_at on task_runs(at desc, id desc);
+`
+
+/**
+ * Compact persisted per-task working memory and read/cooldown cursors: one row per task.
+ */
+const TASK_STATE = `
+create table if not exists task_state (
+  task_id text primary key,
+  updated_at integer not null,
+  note text not null default '',
+  last_read_at integer not null default 0,
+  last_alert_hash text,
+  last_model_at integer
+);
+`
+
+/**
  * Version 7 filed each exchange under its session, from 0.2.20 to 0.2.22, when every message was a
  * conversation of its own. Nothing reads or writes the column now, but those versions stamped their
  * files 7, and a file stamped newer than the app is refused: the column stays, and the version with
@@ -195,6 +246,8 @@ ${WATCHED}
 ${NOTIFICATIONS}
 ${THREADS}
 ${EXCHANGES}
+${TASK_RUNS}
+${TASK_STATE}
 `
 
 /** One run of the orchestrator, as it goes to the store. */
@@ -263,6 +316,30 @@ export interface Store {
   unread(): number
   /** Files what a watch just saw, and answers what it saw before, or null the first time. */
   watch(seen: Observation): { previous: Observation | null }
+  /** Reads the latest committed watch observation for a task without writing a new baseline. */
+  readWatch(task: string): Observation | null
+  /** Commits a watch baseline after a run succeeds (or initializes on first check). */
+  commitWatch(seen: Observation): void
+  /** Files one full scheduled-task run in SQLite and trims older rows past the per-task cap. */
+  recordTaskRun(run: NewTaskRun): number
+  /** Reads scheduled-task runs newest first, optionally filtered by task, cursor, unchanged, or failures. */
+  taskRuns(query?: TaskRunQuery): StoredTaskRun[]
+  /** Reads a task's persisted working-memory state, or null if none exists yet. */
+  getTaskState(taskId: string): TaskMemoryState | null
+  /** Upserts fields on a task's persisted working-memory state and returns the updated row. */
+  saveTaskState(
+    patch: Partial<Omit<TaskMemoryState, 'taskId'>> & { taskId: string; updatedAt: number },
+  ): TaskMemoryState
+  /** Clears a task's working-memory note while preserving read and cooldown cursors. */
+  clearTaskNote(taskId: string, updatedAt: number): TaskMemoryState
+  /** Marks runs of `taskId` up to `readAt` as read and returns updated unread counts per task. */
+  markTaskRead(taskId: string, readAt: number): Record<string, number>
+  /** Returns unread speaking/failed run counts keyed by task id. */
+  taskUnreadCounts(): Record<string, number>
+  /** Deletes all persisted run history, working memory, and watch baselines for a removed task. */
+  forgetTask(taskId: string): void
+  /** Returns the latest non-task-authored exchange id for a chat, or 0 when none exist. */
+  latestNonTaskExchangeId(chat: string): number
   /** Files what one run of the model cost. */
   recordUsage(usage: UsageRecord): void
   /** What has been spent today, by origin, for the budget and for the Data pane. */
@@ -372,6 +449,111 @@ export function openStore(file: string): Store {
   const readUsage = db.prepare(
     'select origin, sum(input) input, sum(output) output, count(*) runs from usage where day = ? group by origin order by origin',
   )
+  const readLatestNonTaskExchange = db.prepare('select max(id) id from exchanges where chat = ? and task is null')
+  const insertTaskRun = db.prepare(
+    'insert into task_runs (task_id, at, ms, ok, status, changed, observed_rooms, result, citations, steps, error, input_tokens, output_tokens) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  )
+  const trimTaskRuns = db.prepare(
+    `delete from task_runs where task_id = ? and id not in (select id from task_runs where task_id = ? order by id desc limit ${TASK_RUNS_PER_TASK_MAX})`,
+  )
+  const readTaskRuns = db.prepare(
+    `select id, task_id, at, ms, ok, status, changed, observed_rooms, result, citations, steps, error, input_tokens, output_tokens
+     from task_runs
+     where (? is null or task_id = ?)
+       and id < ?
+       and (? = 1 or status != 'unchanged')
+       and (? = 0 or ok = 0)
+     order by id desc
+     limit ?`,
+  )
+  const readTaskState = db.prepare(
+    'select task_id, updated_at, note, last_read_at, last_alert_hash, last_model_at from task_state where task_id = ?',
+  )
+  const upsertTaskState = db.prepare(
+    `insert into task_state (task_id, updated_at, note, last_read_at, last_alert_hash, last_model_at)
+     values (?, ?, ?, ?, ?, ?)
+     on conflict(task_id) do update set
+       updated_at = excluded.updated_at,
+       note = excluded.note,
+       last_read_at = excluded.last_read_at,
+       last_alert_hash = excluded.last_alert_hash,
+       last_model_at = excluded.last_model_at`,
+  )
+  const markTaskReadStmt = db.prepare(
+    `insert into task_state (task_id, updated_at, note, last_read_at, last_alert_hash, last_model_at)
+     values (?, ?, '', ?, null, null)
+     on conflict(task_id) do update set
+       updated_at = excluded.updated_at,
+       last_read_at = max(task_state.last_read_at, excluded.last_read_at)`,
+  )
+  const readTaskUnread = db.prepare(
+    `select r.task_id, count(*) n
+     from task_runs r
+     left join task_state s on s.task_id = r.task_id
+     where r.status not in ('unchanged', 'skipped')
+       and (r.ok = 0 or trim(r.result) != '')
+       and r.at > coalesce(s.last_read_at, 0)
+     group by r.task_id`,
+  )
+  const deleteTaskRuns = db.prepare('delete from task_runs where task_id = ?')
+  const deleteTaskState = db.prepare('delete from task_state where task_id = ?')
+  const deleteWatched = db.prepare('delete from watched where task = ?')
+
+  interface TaskRunRow {
+    id: number
+    task_id: string
+    at: number
+    ms: number
+    ok: number
+    status: string
+    changed: number
+    observed_rooms: string
+    result: string
+    citations: string | null
+    steps: string | null
+    error: string | null
+    input_tokens: number
+    output_tokens: number
+  }
+  interface TaskStateRow {
+    task_id: string
+    updated_at: number
+    note: string
+    last_read_at: number
+    last_alert_hash: string | null
+    last_model_at: number | null
+  }
+  const toTaskRun = (row: TaskRunRow): StoredTaskRun => ({
+    id: row.id,
+    taskId: row.task_id,
+    at: row.at,
+    ms: row.ms,
+    ok: row.ok === 1,
+    status: row.status as TaskRunStatus,
+    changed: row.changed === 1,
+    observedRooms: JSON.parse(row.observed_rooms) as string[],
+    result: row.result,
+    ...(row.citations === null ? {} : { citations: JSON.parse(row.citations) as Citation[] }),
+    ...(row.steps === null ? {} : { steps: JSON.parse(row.steps) as string[] }),
+    ...(row.error === null ? {} : { error: row.error }),
+    inputTokens: row.input_tokens,
+    outputTokens: row.output_tokens,
+  })
+  const toTaskState = (row: TaskStateRow): TaskMemoryState => ({
+    taskId: row.task_id,
+    updatedAt: row.updated_at,
+    note: row.note,
+    lastReadAt: row.last_read_at,
+    lastAlertHash: row.last_alert_hash,
+    lastModelAt: row.last_model_at,
+  })
+  const unreadCountsOf = (): Record<string, number> => {
+    const out: Record<string, number> = {}
+    for (const row of readTaskUnread.all() as { task_id: string; n: number }[]) {
+      if (row.n > 0) out[row.task_id] = row.n
+    }
+    return out
+  }
 
   return {
     record(run) {
@@ -507,6 +689,104 @@ export function openStore(file: string): Store {
       return { previous: previous ? { ...previous } : null }
     },
 
+    readWatch(task) {
+      const row = readWatched.get(task) as (Observation & { hash: string }) | undefined
+      return row ? { task: row.task, at: row.at, text: row.text } : null
+    },
+
+    commitWatch(seen) {
+      insertWatched.run(seen.task, seen.at, hashOf(seen.text), seen.text)
+      trimWatched.run(seen.task, seen.task)
+    },
+
+    recordTaskRun(run) {
+      const result = insertTaskRun.run(
+        run.taskId,
+        run.at,
+        Math.max(0, Math.round(run.ms)),
+        run.ok ? 1 : 0,
+        run.status,
+        run.changed ? 1 : 0,
+        JSON.stringify(run.observedRooms ?? []),
+        run.result,
+        run.citations?.length ? JSON.stringify(run.citations) : null,
+        run.steps?.length ? JSON.stringify(run.steps) : null,
+        run.error ?? null,
+        Math.max(0, Math.round(run.inputTokens)),
+        Math.max(0, Math.round(run.outputTokens)),
+      )
+      trimTaskRuns.run(run.taskId, run.taskId)
+      return Number(result.lastInsertRowid)
+    },
+
+    taskRuns(query = {}) {
+      const taskId = query.taskId?.trim() || null
+      const limit = Math.max(1, Math.min(Math.trunc(query.limit ?? 50), TASK_RUNS_READ_MAX))
+      const before = query.before ?? Number.MAX_SAFE_INTEGER
+      const includeUnchanged = query.includeUnchanged ? 1 : 0
+      const onlyFailures = query.onlyFailures ? 1 : 0
+      const rows = readTaskRuns.all(
+        taskId,
+        taskId,
+        before,
+        includeUnchanged,
+        onlyFailures,
+        limit,
+      ) as unknown as TaskRunRow[]
+      return rows.map(toTaskRun)
+    },
+
+    getTaskState(taskId) {
+      const row = readTaskState.get(taskId) as TaskStateRow | undefined
+      return row ? toTaskState(row) : null
+    },
+
+    saveTaskState(patch) {
+      const existing = readTaskState.get(patch.taskId) as TaskStateRow | undefined
+      const next: TaskMemoryState = {
+        taskId: patch.taskId,
+        updatedAt: patch.updatedAt,
+        note: patch.note !== undefined ? normalizeTaskNote(patch.note) : (existing?.note ?? ''),
+        lastReadAt: patch.lastReadAt !== undefined ? patch.lastReadAt : (existing?.last_read_at ?? 0),
+        lastAlertHash: patch.lastAlertHash !== undefined ? patch.lastAlertHash : (existing?.last_alert_hash ?? null),
+        lastModelAt: patch.lastModelAt !== undefined ? patch.lastModelAt : (existing?.last_model_at ?? null),
+      }
+      upsertTaskState.run(next.taskId, next.updatedAt, next.note, next.lastReadAt, next.lastAlertHash, next.lastModelAt)
+      return next
+    },
+
+    clearTaskNote(taskId, updatedAt) {
+      const existing = readTaskState.get(taskId) as TaskStateRow | undefined
+      const next: TaskMemoryState = {
+        taskId,
+        updatedAt,
+        note: '',
+        lastReadAt: existing?.last_read_at ?? 0,
+        lastAlertHash: existing?.last_alert_hash ?? null,
+        lastModelAt: existing?.last_model_at ?? null,
+      }
+      upsertTaskState.run(next.taskId, next.updatedAt, next.note, next.lastReadAt, next.lastAlertHash, next.lastModelAt)
+      return next
+    },
+
+    markTaskRead(taskId, readAt) {
+      markTaskReadStmt.run(taskId, readAt, readAt)
+      return unreadCountsOf()
+    },
+
+    taskUnreadCounts: () => unreadCountsOf(),
+
+    forgetTask(taskId) {
+      deleteTaskRuns.run(taskId)
+      deleteTaskState.run(taskId)
+      deleteWatched.run(taskId)
+    },
+
+    latestNonTaskExchangeId(chat) {
+      const row = readLatestNonTaskExchange.get(chat) as { id: number | null } | undefined
+      return row?.id ?? 0
+    },
+
     recordUsage(usage) {
       insertUsage.run(
         usage.day,
@@ -591,6 +871,10 @@ function migrate(db: DatabaseSync): void {
     if (found < 6) db.exec(EXCHANGES)
     if (found < 7) addSession(db)
     if (found < 8) toEight(db)
+    if (found < 9) {
+      db.exec(TASK_RUNS)
+      db.exec(TASK_STATE)
+    }
   }
   db.exec(`pragma user_version = ${VERSION}`)
 }

@@ -10,7 +10,7 @@ import type { WelcomeOnboarding } from './agent/welcome'
 export type { OnboardingAction, WelcomeOnboarding } from './agent/welcome'
 import type { ElementMode, Grid, GridSize, PanelContent, Placement, Rect } from './grid/grid'
 import type { Loop } from './loops/loops'
-import type { Task, TaskInput } from './tasks/tasks'
+import type { Task, TaskInput, TaskPatch } from './tasks/tasks'
 import type { Theme } from './app/theme'
 import type { Eye } from './app/eye'
 import type { JaspersSignIn } from './app/jaspers'
@@ -299,6 +299,8 @@ export interface AppState {
   memories: MemoryInfo[]
   /** Scheduled work, every workspace's, oldest first. Persisted in tasks.json. */
   tasks: Task[]
+  /** Unread speaking/failed task run counts keyed by task id. Read from SQLite; never persisted in state.json. */
+  taskUnread?: Record<string, number>
   background: BackgroundInfo
   /** Which version this is, and whether a newer one is on its way. Never persisted. */
   updates: UpdateInfo
@@ -483,9 +485,12 @@ export type Action =
   | { type: 'notice.dismiss'; id: string }
   | { type: 'inbox.read'; ids: number[] }
   | { type: 'task.schedule'; input: TaskInput }
+  | { type: 'task.update'; id: string; patch: TaskPatch }
   | { type: 'task.setEnabled'; id: string; enabled: boolean }
   | { type: 'task.remove'; id: string }
   | { type: 'task.run'; id: string }
+  | { type: 'task.markRead'; id: string }
+  | { type: 'task.clearNote'; id: string }
   | { type: 'background.setOpenAtLogin'; enabled: boolean }
   /** Settings > About's Check for updates: what it finds lands in `updates`. */
   | { type: 'updates.check' }

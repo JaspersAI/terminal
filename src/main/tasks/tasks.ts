@@ -35,7 +35,7 @@ import { TASK_COMMANDS_MAX } from '../../shared/app/pro-mode'
 import type { TaskAskResult, TaskRequest } from '../agent/orchestrator'
 import { addNotice } from '../app/notices'
 import { getState, subscribe, update } from '../state'
-import { watch } from '../data/store'
+import { clearTaskNote, forgetTaskData, markTaskRead, taskUnreadCounts, watch } from '../data/store'
 
 // Tasks in main: the mutations every door goes through, the renderer's actions and the
 // orchestrator's tools alike, and the scheduler that runs them. A task belongs to a workspace: the
@@ -203,6 +203,7 @@ export function startTasks(next: SchedulerDeps): void {
     if (started && after.tasks !== before.tasks) arm()
   })
   startAfterGrace(STARTUP_GRACE_MS)
+  syncTaskUnread()
 }
 
 /** While the machine sleeps: disarm until wake, so an overdue timer does not fire before the network is back. */
@@ -336,9 +337,37 @@ export function setTaskEnabled(id: string, enabled: boolean, at = now()): Task {
   return task
 }
 
+/** Syncs unread task run counts from SQLite into the state tree. */
+export function setTaskUnread(counts: Record<string, number>): void {
+  update((state) => ({ ...state, taskUnread: counts }))
+}
+
+/** Reads initial unread task counts from SQLite at startup. */
+export function syncTaskUnread(): void {
+  void taskUnreadCounts().then(setTaskUnread)
+}
+
+/** Marks all runs of `id` up to now as read and updates the pushed unread counts. */
+export async function markTaskRunsRead(id: string): Promise<void> {
+  getTask(id)
+  const counts = await markTaskRead(id, now())
+  if (counts !== null) setTaskUnread(counts)
+}
+
+/** Clears a task's persisted working-memory note in SQLite. */
+export async function clearTaskMemoryNote(id: string): Promise<void> {
+  getTask(id)
+  await clearTaskNote(id, now())
+}
+
 export function cancelTask(id: string, workspaceId?: string): void {
   getTask(id, workspaceId)
-  update((state) => ({ ...state, tasks: state.tasks.filter((t) => t.id !== id) }))
+  update((state) => {
+    const nextUnread = { ...state.taskUnread }
+    delete nextUnread[id]
+    return { ...state, tasks: state.tasks.filter((t) => t.id !== id), taskUnread: nextUnread }
+  })
+  void forgetTaskData(id)
 }
 
 /** Runs a task at once, whatever its time and whether it is paused. Refused while a run of it is in flight. */

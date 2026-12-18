@@ -60,6 +60,10 @@ function harnessUpdate(fn: (s: FakeMainState) => FakeMainState): void {
     fakeWatches.set(task, text)
     return { previous: previous !== null ? { text: previous } : null }
   },
+  clearTaskNote: async () => null,
+  forgetTaskData: async () => undefined,
+  markTaskRead: async () => ({}),
+  taskUnreadCounts: async () => ({}),
 }
 
 let hooksInstalled = false
@@ -73,7 +77,7 @@ function installHooks(): void {
     `const h = globalThis.__tasksTestHarness; export const addNotice = h.addNotice;`,
   )}`
   const storeStub = `data:text/javascript,${encodeURIComponent(
-    `const h = globalThis.__tasksTestHarness; export const watch = h.watch;`,
+    `const h = globalThis.__tasksTestHarness; export const watch = h.watch; export const clearTaskNote = h.clearTaskNote; export const forgetTaskData = h.forgetTaskData; export const markTaskRead = h.markTaskRead; export const taskUnreadCounts = h.taskUnreadCounts;`,
   )}`
 
   registerHooks({

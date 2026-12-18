@@ -90,6 +90,8 @@ export interface MainState {
   memories: Memory[]
   /** Scheduled work. Persisted in tasks.json beside the counter its ids come from. */
   tasks: Task[]
+  /** Unread speaking/failed task run counts keyed by task id. Read from SQLite, never persisted. */
+  taskUnread: Record<string, number>
   /** The last task id number handed out. Never reused. */
   taskSeq: number
   /** Whether the app opens at login. Read from the OS at startup, never persisted. */
@@ -281,6 +283,7 @@ export function toPublic(state: MainState): AppState {
     // The index, never the bodies: the whole tree goes to every window on every change.
     memories: publicMemoriesOf(state.memories),
     tasks: state.tasks,
+    taskUnread: state.taskUnread,
     background: state.background,
     updates: state.updates,
     budgets: state.budgets,

@@ -31,7 +31,18 @@ import { registerMemoryIpc, startMemory } from './agent/memory'
 import { startThreads } from './agent/thread-file'
 import { startInbox } from './app/notices'
 import { dayOf, nextLocalDayStart, overBudget } from '../shared/agent/budget'
-import { compact, notifications, query, spentToday, startStore, stats, stopOnQuit, usageToday } from './data/store'
+import {
+  compact,
+  getTaskMemory,
+  notifications,
+  query,
+  readTaskRuns,
+  spentToday,
+  startStore,
+  stats,
+  stopOnQuit,
+  usageToday,
+} from './data/store'
 import { startBackground, startsHidden } from './app/background'
 import { deleteRecordings, endSession, eyeFolder, record, startEye, suspendEye, wakeEye } from './eye/eye'
 import { recordAction, recordNote, startTelemetry } from './eye/taps'
@@ -252,6 +263,20 @@ app.whenReady().then(async () => {
   ipcMain.handle('store:stats', () => stats())
   ipcMain.handle('store:usage', () => usageToday())
   ipcMain.handle('inbox:list', (_event, limit: unknown) => notifications(typeof limit === 'number' ? limit : 200))
+  ipcMain.handle('tasks:runs', (_event, queryInput: unknown) => {
+    const raw = (typeof queryInput === 'object' && queryInput !== null ? queryInput : {}) as Record<string, unknown>
+    return readTaskRuns({
+      ...(typeof raw.taskId === 'string' && raw.taskId.trim() ? { taskId: raw.taskId.trim() } : {}),
+      ...(typeof raw.limit === 'number' && Number.isInteger(raw.limit) ? { limit: raw.limit } : {}),
+      ...(typeof raw.before === 'number' && Number.isInteger(raw.before) ? { before: raw.before } : {}),
+      ...(raw.includeUnchanged === true ? { includeUnchanged: true } : {}),
+      ...(raw.onlyFailures === true ? { onlyFailures: true } : {}),
+    })
+  })
+  ipcMain.handle('tasks:state', (_event, taskId: unknown) => {
+    if (typeof taskId !== 'string' || !/^t\d+$/.test(taskId.trim())) throw new Error('A task id like t1 is required.')
+    return getTaskMemory(taskId.trim())
+  })
   ipcMain.handle('store:compact', () => compact())
   ipcMain.handle('dataset:rows', (_event, datasetId: unknown) => {
     if (typeof datasetId !== 'string' || !datasetId) throw new Error('A dataset id is required.')

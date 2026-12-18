@@ -264,6 +264,7 @@ export function load(): MainState {
     // The folder is read at startup; nothing about it comes off state.json.
     memories: [],
     tasks,
+    taskUnread: {},
     taskSeq: typeof tasksFile?.seq === 'number' ? tasksFile.seq : 0,
     // The OS says; background.ts asks it once the app is ready.
     background: { openAtLogin: false, canOpenAtLogin: false },

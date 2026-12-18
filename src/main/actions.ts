@@ -93,7 +93,7 @@ import {
   type SecretRequest,
 } from '../shared/state'
 import { isTabColor, reorderTabs } from '../shared/tabs/tabs'
-import type { TaskCall, TaskInput } from '../shared/tasks/tasks'
+import type { TaskCall, TaskInput, TaskPatch } from '../shared/tasks/tasks'
 import { connectionsOf } from './plugins/connections'
 import { secretProgress, secretRefs, type SecretProgress } from '../shared/plugins/connections'
 import { unsetRequiredSecret } from '../shared/plugins/plugins'
@@ -149,7 +149,15 @@ import { getState, update, subscribe } from './state'
 import { setOpenAtLogin } from './app/background'
 import { checkForUpdates, installUpdate } from './app/updates'
 import { removeSkill, setSkillEnabled } from './skills/skills'
-import { cancelTask, runTaskNow, scheduleTask, setTaskEnabled } from './tasks/tasks'
+import {
+  cancelTask,
+  clearTaskMemoryNote,
+  markTaskRunsRead,
+  runTaskNow,
+  scheduleTask,
+  setTaskEnabled,
+  updateTask,
+} from './tasks/tasks'
 
 // Every way the tree changes, by name. `dispatch` is the renderer's door: what comes over IPC is
 // not trusted, so each handler checks the shape of its arguments before calling the mutation.
@@ -369,12 +377,17 @@ const HANDLERS: Record<Action['type'], Handler> = {
   'task.schedule': (raw) => {
     scheduleTask(asTaskInput(raw.input))
   },
+  'task.update': (raw) => {
+    updateTask(asString(raw.id), asTaskPatch(raw.patch))
+  },
   'task.setEnabled': (raw) => {
     setTaskEnabled(asString(raw.id), asBoolean(raw.enabled))
   },
   'task.remove': (raw) => cancelTask(asString(raw.id)),
   // A run takes as long as its tool or the orchestrator does, so it is started, not waited for.
   'task.run': (raw) => runTaskNow(asString(raw.id)),
+  'task.markRead': (raw) => markTaskRunsRead(asString(raw.id)),
+  'task.clearNote': (raw) => clearTaskMemoryNote(asString(raw.id)),
   'background.setOpenAtLogin': (raw) => setOpenAtLogin(asBoolean(raw.enabled)),
   'updates.check': () => checkForUpdates(),
   'updates.install': () => installUpdate(),
@@ -1801,6 +1814,24 @@ function asTaskInput(value: unknown): TaskInput {
     }
   }
   throw new Error('A task is { workspaceId, instructions, executeAt, every, at, call, model }.')
+}
+
+function asTaskPatch(value: unknown): TaskPatch {
+  if (!isRecord(value)) throw new Error('patch must be an object.')
+  const patch: TaskPatch = {}
+  if (typeof value.workspaceId === 'string') patch.workspaceId = value.workspaceId
+  if (typeof value.roomId === 'string' || value.roomId === null) patch.roomId = value.roomId
+  if (typeof value.instructions === 'string') patch.instructions = value.instructions
+  if (typeof value.executeAt === 'number') patch.executeAt = value.executeAt
+  if (value.every === null || typeof value.every === 'number') patch.every = value.every
+  if (value.at === null) patch.at = null
+  else if (value.at !== undefined) patch.at = parseClockRule(value.at)
+  if (value.speak === 'always' || value.speak === 'changed') patch.speak = value.speak
+  if (typeof value.enabled === 'boolean') patch.enabled = value.enabled
+  if (value.call === null) patch.call = null
+  else if (value.call !== undefined) patch.call = asTaskCall(value.call)
+  if (typeof value.model === 'string' || value.model === null) patch.model = value.model
+  return patch
 }
 
 function asTaskCall(value: unknown): TaskCall | null {
