@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { ORCHESTRATOR_TOOLS } from '../loops/loops.ts'
 import {
+  afterQuietRun,
   afterRun,
   allowedTaskToolNames,
   checkCommands,
@@ -1201,4 +1202,20 @@ test('allowedTaskToolNames is strictly fail-closed on view tools and excludes ro
   assert.equal(bound.has('build_plugin'), false)
   assert.equal(bound.has('update_room'), false)
   assert.equal(bound.has('create_room'), false)
+})
+
+test('afterQuietRun advances runs, nextAt, and lastCheckedAt without overwriting the last spoken finding or evicting history', () => {
+  const spoken = afterRun(
+    task({ id: 't60', kind: 'watch', speak: 'changed', call: null, every: 15 * S, executeAt: T0 }),
+    { at: T0, ok: true, result: 'Oil inventory fell 4.2M bbl.', ms: 120 },
+  )
+  let current = spoken
+  for (let i = 1; i <= 20; i++) {
+    current = afterQuietRun(current, { at: T0 + i * 15 * S, ms: 5, result: 'unchanged' })
+  }
+  assert.equal(current.runs, 21)
+  assert.equal(current.lastRun?.result, 'Oil inventory fell 4.2M bbl.')
+  assert.equal(current.lastCheckedAt, T0 + 20 * 15 * S)
+  assert.equal(current.nextAt, T0 + 21 * 15 * S)
+  assert.equal(current.history.length, 0, 'quiet unchanged ticks never evict real findings from history')
 })

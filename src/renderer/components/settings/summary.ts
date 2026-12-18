@@ -3,6 +3,7 @@ import { unsetRequiredSecret } from '../../../shared/plugins/plugins.ts'
 import type { ConnectionInfo, PluginInfo, SkillInfo } from '../../../shared/state'
 import {
   isPending,
+  isQuietRunResult,
   scheduleText,
   shortLocal,
   taskKindOf,
@@ -13,6 +14,7 @@ import {
   type Task,
   type TaskStatus,
 } from '../../../shared/tasks/tasks.ts'
+import type { StoredTaskRun } from '../../../shared/tasks/runs.ts'
 
 // What a row in a Settings list says of its entry, in one short line, and which entry a split list
 // shows. Pure, so a test reads it.
@@ -112,16 +114,28 @@ export function taskBadgeSummary(
 }
 
 /**
- * The last spoken LLM reply for `task` (both `ask` and `watch` tasks, fixing the legacy `!task.call`
- * check that hid watch replies), or '' for pure tool calls and quiet `unchanged`/`cooldown` ticks.
+ * The latest spoken LLM reply for `task` (both `ask` and `watch` tasks, fixing the legacy `!task.call`
+ * check that hid watch replies), falling back across `lastRun`, `history`, and loaded SQLite `runs`
+ * so subsequent quiet `unchanged` ticks never erase the latest finding from the detail view.
  */
 export function taskAnswerText(
-  task: Pick<Task, 'kind' | 'call' | 'speak' | 'observe' | 'watchSql' | 'lastRun'>,
+  task: Pick<Task, 'kind' | 'call' | 'speak' | 'observe' | 'watchSql' | 'lastRun' | 'history'>,
+  storedRuns?: readonly Pick<StoredTaskRun, 'ok' | 'status' | 'result'>[] | null,
 ): string {
-  if (!task.lastRun?.ok || !taskSpeaks(task)) return ''
-  const trimmed = task.lastRun.result.trim()
-  if (!trimmed || trimmed === 'unchanged' || trimmed === 'cooldown') return ''
-  return trimmed
+  if (!taskSpeaks(task)) return ''
+  for (const candidate of [task.lastRun, ...(task.history ?? [])]) {
+    if (candidate?.ok && !isQuietRunResult(candidate.result)) {
+      return candidate.result.trim()
+    }
+  }
+  if (storedRuns) {
+    for (const run of storedRuns) {
+      if (run.ok && run.status !== 'unchanged' && run.status !== 'skipped' && !isQuietRunResult(run.result)) {
+        return run.result.trim()
+      }
+    }
+  }
+  return ''
 }
 
 /** Compact label describing what a task observes across tabs. */

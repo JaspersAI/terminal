@@ -232,6 +232,8 @@ export interface Task {
   createdAt: number
   runs: number
   lastRun: TaskRun | null
+  /** When a quiet watch last checked with no change (keeps `lastRun` pointing at the last spoken finding). */
+  lastCheckedAt?: number | null
   /** When it runs next; null once a one-shot has run. */
   nextAt: number | null
   /** A run is in flight. Always false after a load. */
@@ -768,12 +770,44 @@ export function afterRun(task: Task, run: TaskRun): Task {
       )
     : task.history
   const finishedAt = run.at + run.ms
-  const next = { ...task, runs: task.runs + 1, lastRun, history, running: false }
+  const next = { ...task, runs: task.runs + 1, lastRun, lastCheckedAt: run.at, history, running: false }
   if (isBudgetPaused(task, finishedAt)) {
     const nextAt = nextAfterBudgetReset(next, task.budgetPausedUntil!)
     return { ...next, nextAt, budgetPausedUntil: nextAt === null ? null : task.budgetPausedUntil }
   }
   return { ...next, nextAt: computeNext(next, finishedAt), budgetPausedUntil: null }
+}
+
+const QUIET_RESULTS = new Set(['unchanged', 'cooldown'])
+
+/** Whether a TaskRun holds a quiet sentinel (`unchanged` / `cooldown`) rather than a real finding or error. */
+export function isQuietRunResult(result: string): boolean {
+  const trimmed = result.trim()
+  return trimmed === '' || QUIET_RESULTS.has(trimmed)
+}
+
+/**
+ * Updates a watch task after a quiet zero-token tick (`unchanged` or `cooldown`): advances `runs`,
+ * `nextAt`, and `lastCheckedAt` without overwriting a prior meaningful `lastRun` or evicting real
+ * findings from `task.history`.
+ */
+export function afterQuietRun(task: Task, run: Pick<TaskRun, 'at' | 'ms' | 'result'>): Task {
+  const quietRun: TaskRun = { at: run.at, ok: true, result: run.result.slice(0, RESULT_MAX), ms: run.ms }
+  const keepLast = task.lastRun !== null && (!task.lastRun.ok || !isQuietRunResult(task.lastRun.result))
+  const finishedAt = run.at + run.ms
+  const scheduleBasis = { executeAt: task.executeAt, every: task.every, at: task.at, lastRun: quietRun }
+  const next: Task = {
+    ...task,
+    runs: task.runs + 1,
+    lastRun: keepLast ? task.lastRun : quietRun,
+    lastCheckedAt: run.at,
+    running: false,
+  }
+  if (isBudgetPaused(task, finishedAt)) {
+    const nextAt = nextAfterBudgetReset(scheduleBasis, task.budgetPausedUntil!)
+    return { ...next, nextAt, budgetPausedUntil: nextAt === null ? null : task.budgetPausedUntil }
+  }
+  return { ...next, nextAt: computeNext(scheduleBasis, finishedAt), budgetPausedUntil: null }
 }
 
 /** The input a task is made from, checked and trimmed. What is wrong is said for the model and the user alike. */

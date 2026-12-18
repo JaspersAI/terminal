@@ -323,9 +323,12 @@ function TaskDetail({
   if (task.model) parts.push(`on ${task.model}`)
   if (task.enabled && task.nextAt !== null) parts.push(`next ${when(task.nextAt)}`)
   if (task.lastRun) parts.push(`last ${when(task.lastRun.at)} ${task.lastRun.ok ? 'ok' : 'failed'}`)
+  if (task.lastCheckedAt && (!task.lastRun || task.lastCheckedAt > task.lastRun.at)) {
+    parts.push(`checked ${when(task.lastCheckedAt)}`)
+  }
   parts.push(`${task.runs} ${task.runs === 1 ? 'run' : 'runs'}`)
   const failure = task.lastRun && !task.lastRun.ok ? task.lastRun.result : ''
-  const answer = taskAnswerText(task)
+  const answer = taskAnswerText(task, runs)
   const commands = task.commands ?? []
 
   return (

@@ -1,4 +1,5 @@
 import {
+  afterQuietRun,
   afterRun,
   checkTaskInput,
   clearExpiredBudgetPauses,
@@ -573,7 +574,7 @@ async function execute(task: Task, options?: { manual?: boolean }): Promise<void
     const ms = now() - at
     console.log(`[tasks] ${current.id} ${status} (${ms} ms)`)
     const still = getState().tasks.find((t) => t.id === current.id)
-    if (still) replace(afterRun(still, { at, ok: true, result: labelText, ms }))
+    if (still) replace(afterQuietRun(still, { at, result: labelText, ms }))
     await recordTaskRun({
       taskId: current.id,
       at,

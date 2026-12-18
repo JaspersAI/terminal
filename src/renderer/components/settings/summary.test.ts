@@ -307,6 +307,22 @@ test('taskAnswerText displays spoken watch LLM replies while hiding pure tool ca
   }
   assert.equal(taskAnswerText(unchangedWatch), '')
 
+  // Even when lastRun was overwritten by a quiet tick, history or SQLite runs still supply Latest output.
+  assert.equal(
+    taskAnswerText({
+      ...unchangedWatch,
+      history: [{ at: NOW - 15_000, ok: true, result: 'NVDA filed a new 8-K.', ms: 500 }],
+    }),
+    'NVDA filed a new 8-K.',
+  )
+  assert.equal(
+    taskAnswerText(unchangedWatch, [
+      { ok: true, status: 'unchanged', result: 'unchanged' },
+      { ok: true, status: 'ok', result: 'Cross-tab finding from SQLite.' },
+    ]),
+    'Cross-tab finding from SQLite.',
+  )
+
   const pureCall = task({
     kind: 'call',
     speak: 'always',
