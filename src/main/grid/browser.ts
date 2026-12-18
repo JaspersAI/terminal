@@ -4,14 +4,27 @@ import path from 'node:path'
 import {
   app,
   BrowserWindow,
+  dialog,
   ipcMain,
+  nativeTheme,
   session,
+  shell,
   WebContentsView,
   type Session,
   type WebContents,
   type WebPreferences,
 } from 'electron'
 import { zoomKey } from '../../shared/app/eye-events'
+import {
+  browserWebAuthnCapabilityScript,
+  parseWebAuthnClientEvent,
+  selectWebAuthnAccountDecision,
+  shouldManageBrowserWebAuthn,
+  WEBAUTHN_IPC_CANCEL,
+  WEBAUTHN_IPC_EVENT,
+  webAuthnNoticeBounds,
+  type WebAuthnNoticeState,
+} from '../../shared/grid/browser-webauthn'
 import {
   BROWSER_PARTITION,
   BROWSER_VIEW,
@@ -82,7 +95,8 @@ import {
   type ManagedWindow,
 } from './browser-manager'
 import { changeZoom, findElement, focus } from './grid'
-import { windowNumberOf, windowOf } from './windows'
+import { createBrowserWebAuthnController } from './browser-webauthn-controller'
+import { isHttps, windowNumberOf, windowOf } from './windows'
 import orbLogoDataUrl from '../../renderer/assets/jaspers-logo-black.png?inline'
 
 // Electron's native `WebContentsView` backing for `core/browser` panels. Each tab runs in the
@@ -392,10 +406,355 @@ async function dispatchSyntheticWheel(
 const nativeViews = new WeakMap<ManagedBrowserView, WebContentsView>()
 const viewOwners = new WeakMap<WebContentsView, BrowserWindow>()
 const watchedWindows = new WeakSet<BrowserWindow>()
+const managedBrowserViewsByWcId = new Map<number, WebContentsView>()
+const lastWebAuthnOverlayWindowByWcId = new Map<number, BrowserWindow>()
 const inFlightUrlsByWebContentsId = new Map<number, string>()
 let configuredSession: Session | null = null
 let rawSessionUserAgent = ''
 let activeManager: BrowserManager | null = null
+
+interface WebAuthnOverlayEntry {
+  view: WebContentsView
+  ready: boolean
+  activeWcId: number | null
+  state: WebAuthnNoticeState | null
+}
+
+const webAuthnOverlays = new WeakMap<BrowserWindow, WebAuthnOverlayEntry>()
+const activeWebAuthnWindows = new Set<BrowserWindow>()
+let watchingWebAuthnTheme = false
+
+const webAuthnController = createBrowserWebAuthnController({
+  onChange: (wcId) => {
+    const raw = managedBrowserViewsByWcId.get(wcId)
+    const owner = raw ? viewOwners.get(raw) : undefined
+    const previousOwner = lastWebAuthnOverlayWindowByWcId.get(wcId)
+    if (previousOwner && previousOwner !== owner && !previousOwner.isDestroyed()) {
+      syncWebAuthnOverlayInWindow(previousOwner)
+    }
+    if (owner && !owner.isDestroyed()) {
+      syncWebAuthnOverlayInWindow(owner)
+    } else if (!owner) {
+      lastWebAuthnOverlayWindowByWcId.delete(wcId)
+    }
+  },
+  cancelInPage: (wcId) => {
+    const raw = managedBrowserViewsByWcId.get(wcId)
+    if (raw && !raw.webContents.isDestroyed()) {
+      raw.webContents.send(WEBAUTHN_IPC_CANCEL)
+    }
+  },
+})
+
+function webAuthnNoticeHtml(): string {
+  const isMac = process.platform === 'darwin'
+  return `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root {
+    --bg: #ffffff;
+    --fg: #111111;
+    --muted: #525252;
+    --border: #d4d4d4;
+    --btn-bg: #111111;
+    --btn-fg: #ffffff;
+    --btn-hover: #2b2b2b;
+    --sec-bg: #f5f5f5;
+    --sec-fg: #111111;
+    --sec-hover: #e5e5e5;
+  }
+  :root[data-theme="dark"] {
+    --bg: #141414;
+    --fg: #f5f5f5;
+    --muted: #a3a3a3;
+    --border: #333333;
+    --btn-bg: #f5f5f5;
+    --btn-fg: #111111;
+    --btn-hover: #d4d4d4;
+    --sec-bg: #222222;
+    --sec-fg: #f5f5f5;
+    --sec-hover: #2f2f2f;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-size: 12px;
+    line-height: 1.35;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  #card {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    width: 100%;
+    height: 100%;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+  }
+  #head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  #title {
+    font-weight: 600;
+    font-size: 12px;
+    color: var(--fg);
+    margin: 0;
+  }
+  #close {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+    font-size: 14px;
+    line-height: 1;
+    padding: 0 2px;
+  }
+  #close:hover { color: var(--fg); }
+  #body {
+    margin: 4px 0 8px 0;
+    color: var(--muted);
+    font-size: 11px;
+    line-height: 1.35;
+    overflow: hidden;
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+  }
+  #actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  button.action {
+    appearance: none;
+    border: 1px solid var(--border);
+    border-radius: 0;
+    padding: 4px 9px;
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    line-height: 1.2;
+  }
+  #cancel {
+    background: var(--btn-bg);
+    color: var(--btn-fg);
+    border-color: var(--btn-bg);
+  }
+  #cancel:hover { background: var(--btn-hover); }
+  #open {
+    background: var(--sec-bg);
+    color: var(--sec-fg);
+  }
+  #open:hover { background: var(--sec-hover); }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+  <div id="card">
+    <div>
+      <div id="head">
+        <p id="title"></p>
+        <button id="close" type="button" aria-label="Dismiss" title="Dismiss">&#215;</button>
+      </div>
+      <p id="body"></p>
+    </div>
+    <div id="actions">
+      <button id="cancel" class="action" type="button">Cancel passkey</button>
+      <button id="open" class="action" type="button">Open in browser</button>
+    </div>
+  </div>
+  <script>
+    const isMac = ${isMac ? 'true' : 'false'};
+    const titleEl = document.getElementById('title');
+    const bodyEl = document.getElementById('body');
+    const cancelBtn = document.getElementById('cancel');
+    const openBtn = document.getElementById('open');
+    const closeBtn = document.getElementById('close');
+    cancelBtn.addEventListener('click', () => console.log('__WEBAUTHN_UI__:' + JSON.stringify({ action: 'cancel' })));
+    openBtn.addEventListener('click', () => console.log('__WEBAUTHN_UI__:' + JSON.stringify({ action: 'open' })));
+    closeBtn.addEventListener('click', () => console.log('__WEBAUTHN_UI__:' + JSON.stringify({ action: 'dismiss' })));
+    window.__updateWebAuthnNotice = (state, dark) => {
+      document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+      if (!state) return;
+      const rp = state.relyingPartyId || 'this site';
+      const platformLabel = isMac ? 'macOS Touch ID and iCloud passkeys' : 'Platform passkeys';
+      if (state.phase === 'waiting') {
+        titleEl.textContent = 'Waiting for security key (' + rp + ')';
+        bodyEl.textContent = platformLabel + ' aren\u2019t available in this embedded browser. Touch a USB security key, or cancel to use another sign-in method.';
+        cancelBtn.classList.remove('hidden');
+      } else {
+        titleEl.textContent = 'Passkey not available here (' + rp + ')';
+        bodyEl.textContent = platformLabel + ' aren\u2019t available in this embedded browser. Use another MFA method on the page or open it in your default browser.';
+        cancelBtn.classList.add('hidden');
+      }
+      if (state.canOpenExternal) {
+        openBtn.classList.remove('hidden');
+      } else {
+        openBtn.classList.add('hidden');
+      }
+    };
+  </script>
+</body>
+</html>`
+}
+
+function ensureWebAuthnThemeWatcher(): void {
+  if (watchingWebAuthnTheme) return
+  watchingWebAuthnTheme = true
+  nativeTheme.on('updated', () => {
+    for (const win of activeWebAuthnWindows) {
+      if (win.isDestroyed()) {
+        activeWebAuthnWindows.delete(win)
+        continue
+      }
+      const entry = webAuthnOverlays.get(win)
+      if (entry && entry.state) applyWebAuthnNoticeVisuals(entry)
+    }
+  })
+}
+
+function applyWebAuthnNoticeVisuals(entry: WebAuthnOverlayEntry): void {
+  if (!entry.ready || !entry.state || entry.view.webContents.isDestroyed()) return
+  const payload = {
+    phase: entry.state.phase,
+    relyingPartyId: entry.state.relyingPartyId,
+    canOpenExternal: isHttps(entry.state.pageUrl),
+  }
+  const dark = nativeTheme.shouldUseDarkColors
+  void entry.view.webContents
+    .executeJavaScript(
+      `window.__updateWebAuthnNotice && window.__updateWebAuthnNotice(${JSON.stringify(payload)}, ${dark ? 'true' : 'false'})`,
+    )
+    .catch(() => undefined)
+}
+
+function getOrCreateWebAuthnOverlay(win: BrowserWindow): WebAuthnOverlayEntry {
+  let entry = webAuthnOverlays.get(win)
+  if (entry && !entry.view.webContents.isDestroyed()) return entry
+  ensureWebAuthnThemeWatcher()
+  const view = new WebContentsView({
+    webPreferences: {
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false,
+    },
+  })
+  view.setVisible(false)
+  entry = { view, ready: false, activeWcId: null, state: null }
+  webAuthnOverlays.set(win, entry)
+  activeWebAuthnWindows.add(win)
+  view.webContents.on('did-finish-load', () => {
+    if (!entry) return
+    entry.ready = true
+    applyWebAuthnNoticeVisuals(entry)
+  })
+  view.webContents.on('console-message', (event) => {
+    const msg = event.message
+    if (!msg.startsWith('__WEBAUTHN_UI__:')) return
+    try {
+      const payload = JSON.parse(msg.slice('__WEBAUTHN_UI__:'.length)) as {
+        action?: 'cancel' | 'open' | 'dismiss'
+      }
+      if (!entry || entry.activeWcId === null) return
+      const wcId = entry.activeWcId
+      const state = entry.state
+      if (payload.action === 'cancel') {
+        webAuthnController.cancel(wcId)
+      } else if (payload.action === 'dismiss') {
+        webAuthnController.dismiss(wcId)
+      } else if (payload.action === 'open') {
+        if (state && isHttps(state.pageUrl)) {
+          void shell.openExternal(state.pageUrl).catch(() => undefined)
+        }
+        webAuthnController.cancel(wcId)
+      }
+    } catch {
+      // Ignore malformed notice UI message.
+    }
+  })
+  void view.webContents.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(webAuthnNoticeHtml())}`)
+  win.once('closed', () => {
+    activeWebAuthnWindows.delete(win)
+    if (!view.webContents.isDestroyed()) view.webContents.close()
+  })
+  return entry
+}
+
+function syncWebAuthnOverlayInWindow(win: BrowserWindow): void {
+  if (win.isDestroyed()) return
+  const orbView = orbOverlays.get(win)?.view
+  const existingOverlay = webAuthnOverlays.get(win)
+  let targetWcId: number | null = null
+  let targetView: WebContentsView | null = null
+  let targetNotice: WebAuthnNoticeState | null = null
+
+  for (const child of win.contentView.children) {
+    if (child === orbView || child === existingOverlay?.view) continue
+    if (!(child instanceof WebContentsView) || !child.getVisible() || child.webContents.isDestroyed()) continue
+    const wcId = child.webContents.id
+    if (!managedBrowserViewsByWcId.has(wcId)) continue
+    const notice = webAuthnController.getNotice(wcId)
+    if (notice) {
+      targetWcId = wcId
+      targetView = child
+      targetNotice = notice
+      break
+    }
+  }
+
+  if (!targetView || !targetNotice || targetWcId === null) {
+    if (existingOverlay && !existingOverlay.view.webContents.isDestroyed()) {
+      existingOverlay.activeWcId = null
+      existingOverlay.state = null
+      existingOverlay.view.setVisible(false)
+      if (win.contentView.children.includes(existingOverlay.view)) {
+        win.contentView.removeChildView(existingOverlay.view)
+      }
+    }
+    return
+  }
+
+  const [width = 0, height = 0] = win.getContentSize()
+  const bounds = webAuthnNoticeBounds(targetView.getBounds(), { width, height })
+  if (!bounds) {
+    if (existingOverlay && !existingOverlay.view.webContents.isDestroyed()) {
+      existingOverlay.view.setVisible(false)
+      if (win.contentView.children.includes(existingOverlay.view)) {
+        win.contentView.removeChildView(existingOverlay.view)
+      }
+    }
+    return
+  }
+
+  const entry = getOrCreateWebAuthnOverlay(win)
+  entry.activeWcId = targetWcId
+  entry.state = targetNotice
+  lastWebAuthnOverlayWindowByWcId.set(targetWcId, win)
+  const children = win.contentView.children
+  if (children[children.length - 1] !== entry.view) {
+    win.contentView.addChildView(entry.view)
+  }
+  entry.view.setBounds(bounds)
+  entry.view.setVisible(true)
+  applyWebAuthnNoticeVisuals(entry)
+  if (orbView) syncOrbInWindow(win)
+}
 
 interface OrbOverlayState {
   visible: boolean
@@ -675,9 +1034,10 @@ function syncOrbInWindow(win: BrowserWindow): void {
   if (win.isDestroyed()) return
   const entry = orbOverlays.get(win)
   if (!entry || entry.view.webContents.isDestroyed()) return
+  const webAuthnView = webAuthnOverlays.get(win)?.view
   const orbBounds = orbOverlayBounds(entry.state.x, entry.state.y, entry.state.size)
   const browserBounds = win.contentView.children
-    .filter((c) => c !== entry.view && c.getVisible())
+    .filter((c) => c !== entry.view && c !== webAuthnView && c.getVisible())
     .map((c) => c.getBounds())
   if (
     shouldShowOrbOverlay({
@@ -703,8 +1063,10 @@ function syncOrbInWindow(win: BrowserWindow): void {
 }
 
 function browserWebPreferences(part: Session): WebPreferences {
+  const manageWebAuthn = shouldManageBrowserWebAuthn(process.platform)
   return {
     session: part,
+    ...(manageWebAuthn ? { preload: path.join(__dirname, '../preload/browser.js') } : {}),
     sandbox: true,
     contextIsolation: true,
     nodeIntegration: false,
@@ -748,6 +1110,61 @@ function browserSession(): Session {
     callback(ALLOWED_PERMISSIONS.has(permission))
   })
   partition.setPermissionCheckHandler((_webContents, permission) => ALLOWED_PERMISSIONS.has(permission))
+  partition.on('select-webauthn-account', (_event, details, callback) => {
+    let settled = false
+    const finish = (credentialId: string | null): void => {
+      if (settled) return
+      settled = true
+      callback(credentialId)
+    }
+    const decision = selectWebAuthnAccountDecision(details.accounts)
+    if (decision.action === 'cancel') {
+      finish(null)
+      return
+    }
+    if (decision.action === 'select') {
+      finish(decision.credentialId)
+      return
+    }
+    void (async () => {
+      try {
+        let parentWin: BrowserWindow | undefined
+        const frameUrl = details.frame?.url || ''
+        for (const view of managedBrowserViewsByWcId.values()) {
+          if (view.webContents.isDestroyed()) continue
+          if (details.frame && view.webContents.mainFrame === details.frame.top) {
+            parentWin = viewOwners.get(view)
+            break
+          }
+          if (!parentWin && frameUrl && view.webContents.getURL() === frameUrl) {
+            parentWin = viewOwners.get(view)
+          }
+        }
+        if (!parentWin || parentWin.isDestroyed()) {
+          parentWin = BrowserWindow.getFocusedWindow() ?? undefined
+        }
+        const buttons = [...decision.choices.map((c) => c.label), 'Cancel']
+        const cancelId = buttons.length - 1
+        const boxOptions = {
+          type: 'question' as const,
+          title: 'Choose a passkey',
+          message: `Select an account for ${details.relyingPartyId || 'this site'}`,
+          buttons,
+          cancelId,
+          defaultId: 0,
+        }
+        const result = parentWin
+          ? await dialog.showMessageBox(parentWin, boxOptions)
+          : await dialog.showMessageBox(boxOptions)
+        const chosen = decision.choices[result.response]
+        finish(chosen ? chosen.credentialId : null)
+      } catch {
+        finish(null)
+      } finally {
+        finish(null)
+      }
+    })()
+  })
   partition.on('will-download', (_event, item) => {
     if (!localBrowserDownloadsDir) return
     try {
@@ -808,14 +1225,17 @@ function createNativeView(
   let closedByManager = false
   let stealthScriptRegistered = false
   const { webContents } = raw
+  managedBrowserViewsByWcId.set(webContents.id, raw)
   const fullChrome = process.versions.chrome || '136.0.0.0'
   const systemVersion = process.platform === 'darwin' ? (process.getSystemVersion?.() ?? '') : undefined
   const arm64Translation = app.runningUnderARM64Translation === true
-  const stealthScript = browserStealthScript({
+  const baseStealthScript = browserStealthScript({
     chromeVersion: fullChrome,
     platform: process.platform,
     arch: process.arch,
   })
+  const webAuthnCapsScript = browserWebAuthnCapabilityScript(process.platform)
+  const stealthScript = webAuthnCapsScript ? `${baseStealthScript}\n${webAuthnCapsScript}` : baseStealthScript
   const baseUa = rawSessionUserAgent || webContents.getUserAgent() || part.getUserAgent()
   const startUa = browserUserAgentForUrl(initialUrl, baseUa)
   if (startUa && webContents.getUserAgent() !== startUa) webContents.setUserAgent(startUa)
@@ -974,6 +1394,7 @@ function createNativeView(
   webContents.on('did-stop-loading', () => loadTracker.onDidStopLoading())
   webContents.on('did-navigate', (_event, url) => {
     inFlightUrlsByWebContentsId.delete(webContents.id)
+    webAuthnController.clear(webContents.id)
     uaSync.onDidNavigate(url)
     events.onDidNavigate(url)
   })
@@ -983,6 +1404,7 @@ function createNativeView(
   webContents.on('did-fail-load', (_event, errorCode, errorDescription, _validatedURL, isMainFrame) => {
     if (isMainFrame) {
       inFlightUrlsByWebContentsId.delete(webContents.id)
+      webAuthnController.clear(webContents.id)
       uaSync.onDidFailLoad(isMainFrame)
       loadTracker.onDidFailLoad(isMainFrame)
     }
@@ -992,6 +1414,9 @@ function createNativeView(
   webContents.on('focus', () => events.onFocus())
   webContents.once('destroyed', () => {
     inFlightUrlsByWebContentsId.delete(webContents.id)
+    webAuthnController.clear(webContents.id)
+    managedBrowserViewsByWcId.delete(webContents.id)
+    lastWebAuthnOverlayWindowByWcId.delete(webContents.id)
     if (!closedByManager) events.onClose?.()
   })
   webContents.on('before-input-event', (event, input) => {
@@ -1048,7 +1473,10 @@ function createNativeView(
       lastBounds = { ...bounds }
       raw.setBounds(bounds)
       const owner = viewOwners.get(raw)
-      if (owner && !owner.isDestroyed()) syncOrbInWindow(owner)
+      if (owner && !owner.isDestroyed()) {
+        syncWebAuthnOverlayInWindow(owner)
+        syncOrbInWindow(owner)
+      }
     },
     setVisible: (visible) => {
       if (webContents.isDestroyed()) return
@@ -1058,7 +1486,10 @@ function createNativeView(
       raw.setVisible(visible)
       syncBackgroundThrottling()
       const owner = viewOwners.get(raw)
-      if (owner && !owner.isDestroyed()) syncOrbInWindow(owner)
+      if (owner && !owner.isDestroyed()) {
+        syncWebAuthnOverlayInWindow(owner)
+        syncOrbInWindow(owner)
+      }
     },
     setBackgrounded: (backgrounded) => {
       if (webContents.isDestroyed() || lastBackgrounded === backgrounded) return
@@ -1299,6 +1730,7 @@ function wrapWindow(number: number, win: BrowserWindow): ManagedWindow {
       if (!raw || win.isDestroyed() || raw.webContents.isDestroyed()) return
       viewOwners.set(raw, win)
       if (!win.contentView.children.includes(raw)) win.contentView.addChildView(raw)
+      syncWebAuthnOverlayInWindow(win)
       syncOrbInWindow(win)
     },
     detach: (view) => {
@@ -1306,6 +1738,7 @@ function wrapWindow(number: number, win: BrowserWindow): ManagedWindow {
       if (!raw || win.isDestroyed() || raw.webContents.isDestroyed()) return
       if (viewOwners.get(raw) === win) viewOwners.delete(raw)
       if (win.contentView.children.includes(raw)) win.contentView.removeChildView(raw)
+      syncWebAuthnOverlayInWindow(win)
       syncOrbInWindow(win)
     },
     sendState: (snapshot) => {
@@ -1419,9 +1852,19 @@ export function registerBrowserIpc(): void {
     }
     syncOrbInWindow(win)
   })
+  ipcMain.on(WEBAUTHN_IPC_EVENT, (event, raw: unknown) => {
+    const sender = event.sender
+    if (sender.isDestroyed()) return
+    if (!managedBrowserViewsByWcId.has(sender.id)) return
+    if (event.senderFrame !== sender.mainFrame) return
+    const parsed = parseWebAuthnClientEvent(raw)
+    if (!parsed) return
+    webAuthnController.onClientEvent(sender.id, parsed, sender.getURL())
+  })
 }
 
 export function closeAllBrowsers(): void {
+  webAuthnController.clearAll()
   closeLocalBrowserWindow()
   activeManager?.closeAll()
 }
@@ -1636,16 +2079,19 @@ function layoutLocalBrowser(ctrl: LocalBrowserController): void {
     if (!raw || raw.webContents.isDestroyed()) continue
     const isActive = tab.id === ctrl.activeTabId
     if (isActive) {
+      viewOwners.set(raw, ctrl.win)
       if (!ctrl.win.contentView.children.includes(raw)) ctrl.win.contentView.addChildView(raw)
       tab.view.setBounds(bounds)
       tab.view.setVisible(true)
       tab.view.setBackgrounded?.(false)
     } else {
+      if (viewOwners.get(raw) === ctrl.win) viewOwners.delete(raw)
       tab.view.setVisible(false)
       tab.view.setBackgrounded?.(true)
       if (ctrl.win.contentView.children.includes(raw)) ctrl.win.contentView.removeChildView(raw)
     }
   }
+  syncWebAuthnOverlayInWindow(ctrl.win)
 }
 
 function createLocalBrowserTab(
@@ -1776,6 +2222,9 @@ async function snapshotLocalWindow(
   detail: string,
 ): Promise<LocalBrowserActionResponse> {
   const tab = activeLocalTab(ctrl)
+  const rawView = nativeViews.get(tab.view)
+  const webAuthnStatus =
+    rawView && !rawView.webContents.isDestroyed() ? webAuthnController.getStatus(rawView.webContents.id) : null
   const rawText = (await tab.view.readPageText()) || ''
   const { textPreview, controls } = extractBrowserTextSummary(rawText)
   return {
@@ -1792,6 +2241,15 @@ async function snapshotLocalWindow(
     text: rawText,
     tabs: formatLocalTabs(ctrl),
     downloads: listBrowserDownloads(10),
+    ...(webAuthnStatus
+      ? {
+          webAuthn: {
+            phase: webAuthnStatus.phase,
+            relyingPartyId: webAuthnStatus.relyingPartyId,
+            kind: webAuthnStatus.kind,
+          },
+        }
+      : {}),
   }
 }
 
