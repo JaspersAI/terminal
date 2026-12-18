@@ -229,10 +229,25 @@ export function fileFailed(chat: string, question: string, steps: string[], erro
  * Files a direct assistant/system response (such as an attachment error surfaced as a regular LLM
  * response) into the chat's log and, for Central, into the active Terminal Session.
  */
-export function fileDirectExchange(chat: string, question: string, answer: string): void {
+export function fileDirectExchange(
+  chat: string,
+  question: string,
+  answer: string,
+  extra?: { task?: string; citations?: Citation[] },
+): void {
   if (forgotten.has(chat)) return
   const now = Date.now()
-  const masked = maskExchange({ at: now, question, answer, steps: [] }, knownSecrets())
+  const masked = maskExchange(
+    {
+      at: now,
+      question,
+      answer,
+      steps: [],
+      ...(extra?.task ? { task: extra.task } : {}),
+      ...(extra?.citations?.length ? { citations: extra.citations } : {}),
+    },
+    knownSecrets(),
+  )
   void fileExchange(chat, now, masked)
   if (chat === CENTRAL_CHAT) {
     recordSessionExchange(masked, now)
@@ -295,8 +310,8 @@ export function sentOf(history: Turn[], sending: Sending): Turn[] {
  * thinking are replaced by ones without, never rewritten, since another run may hold the same ones.
  * Said in the log only: it is how a long run goes, not something that happened to it.
  */
-export function putAway(history: Turn[], sending: Sending, log: (line: string) => void): void {
-  const made = setAside(history, sending, INSTRUCTIONS)
+export function putAway(history: Turn[], sending: Sending, log: (line: string) => void, wholeMax?: number): void {
+  const made = setAside(history, sending, INSTRUCTIONS, wholeMax)
   if (!made) return
   log(
     `${answers(made.aside)} set aside, ${made.saved.toLocaleString('en-US')} characters: read, and kept in the thread`,

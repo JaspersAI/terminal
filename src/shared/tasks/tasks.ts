@@ -9,7 +9,7 @@ import { isModelClass, isRoutingEffort, type ModelClass, type RoutingEffort } fr
 import { checkQuery } from '../data/store.ts'
 import { refreshGridOnWake, type Grid } from '../grid/grid.ts'
 import { MAIN_WINDOW } from '../grid/windows.ts'
-import { refreshTarget, type Loops } from '../loops/loops.ts'
+import { refreshTarget, VIEW_TOOLS, type Loops } from '../loops/loops.ts'
 import type { Workspace } from '../state.ts'
 import { checkRule, nextByRule, nextInWindow, ruleText, type ClockRule } from './clock-rule.ts'
 
@@ -86,6 +86,41 @@ export const TASK_EXCLUDED_TOOLS: readonly string[] = [
   // Router tools: scheduled tasks observe rooms via read_room/search_rooms and edit only their optional targetRoomId.
   ...TASK_ROUTER_EXCLUDED_TOOLS,
 ]
+
+/** Read, query, data, and shell tools offered to every bounded scheduled task run. */
+export const TASK_BASE_TOOL_NAMES: readonly string[] = [
+  'get',
+  'query',
+  'run_source',
+  'describe_source',
+  'search_web',
+  'fetch_page',
+  'read_room',
+  'search_rooms',
+  'recall',
+  'read_cells',
+  'read_attachment',
+  'refresh_element',
+  'run_shell',
+]
+
+/**
+ * Pure, fail-closed tool allowlist for a scheduled LLM task run:
+ * - Always allows cross-room reads (`read_room`, `search_rooms`), store/source/web/shell reads.
+ * - NEVER allows router handoff tools (`update_room`, `create_room`, etc.) or `TASK_EXCLUDED_TOOLS`.
+ * - Allows `VIEW_TOOLS` (`place_view`, `set`, `use_browser`, `remove_element`) ONLY when
+ *   `targetRoomId` is set AND matches `contextLoop` so `ownTile` cannot fail open.
+ */
+export function allowedTaskToolNames(targetRoomId?: string, contextLoop?: string): ReadonlySet<string> {
+  const excluded = new Set<string>(TASK_EXCLUDED_TOOLS)
+  const allowed = new Set<string>(TASK_BASE_TOOL_NAMES.filter((name) => !excluded.has(name)))
+  if (targetRoomId && contextLoop === targetRoomId) {
+    for (const name of VIEW_TOOLS) {
+      if (!excluded.has(name)) allowed.add(name)
+    }
+  }
+  return allowed
+}
 
 /**
  * A command is not on that list: a run may make one, and it runs unasked only when it is, to the

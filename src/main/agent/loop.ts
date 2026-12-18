@@ -13,6 +13,7 @@ import type { Handed } from '../../shared/agent/typed'
 import { closedLoop } from '../../shared/loops/closed'
 import { fullName, othersIn, parseRoomInput, replicaPromptInput, roomSharing } from '../../shared/collab/collab'
 import { loopChat, frameOf, gone, LOOP_ID, shut } from '../../shared/loops/loops'
+import type { Citation } from '../../shared/agent/citations'
 import type { Exchange } from '../../shared/agent/transcript'
 import { isSleepWakeError } from '../../shared/tasks/tasks'
 import { findRoomTab, loopsOf, noteLoopOutcome, setLoopRouting, touchLoop } from '../loops/loops'
@@ -331,6 +332,40 @@ export function loopHistory(loop: string, limit: number, before?: number): Promi
   const record = openRecord ?? closedRecord
   if (!record) throw new Error(`Unknown work ${loop}.`)
   return exchanges(loopChat(ownerTabId, record), limit, before)
+}
+
+/**
+ * Serializes a scheduled task that edits views inside `loopId` against interactive runs in that room
+ * using the room's own turn queue, so two agents never mutate the same views at once.
+ */
+export function withRoomTurn<T>(workspaceId: string, loopId: string, job: () => Promise<T>, fallback: T): Promise<T> {
+  const record = loopsOf(workspaceId).list.find((one) => one.id === loopId)
+  const chat = loopChat(workspaceId, record ?? loopId)
+  return turns.take(chat, undefined, job, fallback)
+}
+
+/**
+ * Logs a scheduled task's spoken reply strictly into a room's visible exchange log (`exchanges`,
+ * tagged with `task`) without appending to the room's model thread (`threads`). Keeps replies
+ * visible in the room and to `read_room` with zero prompt-thread growth.
+ */
+export async function roomLogTaskReply(
+  loopId: string,
+  taskId: string,
+  note: string,
+  text: string,
+  citations?: Citation[],
+): Promise<boolean> {
+  const state = getState()
+  const ownerTabId = findRoomTab(state, loopId)
+  if (!ownerTabId) return false
+  const loops = loopsOf(ownerTabId)
+  const record = loops.list.find((one) => one.id === loopId) ?? closedLoop(loops, loopId)?.loop
+  if (!record || record.replica) return false
+  const chat = loopChat(ownerTabId, record)
+  fileDirectExchange(chat, note, text, { task: taskId, citations })
+  collab?.said(ownerTabId, loopId)
+  return true
 }
 
 /**

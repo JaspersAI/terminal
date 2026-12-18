@@ -53,6 +53,7 @@ import { canFlushUploads, flushUploads, startUploads, stopUploads, suspendUpload
 import { startTheme } from './app/theme'
 import { installUpdate, startUpdates } from './app/updates'
 import { startTasks, stopTasks, suspendTasks, wakeTasks } from './tasks/tasks'
+import { collectRoomSnapshot, collectTaskObservation } from './tasks/snapshot'
 import { findTool } from './agent/tools'
 import { registerSchemes, registerViewHost } from './plugins/viewhost'
 import { setOnlineCheck, suspendLlm, wakeLlm } from './llm/http'
@@ -163,6 +164,8 @@ app.whenReady().then(async () => {
     runAsk: runTask,
     intoChat: taskSaid,
     intoCentral: said,
+    snapshotObservation: collectTaskObservation,
+    snapshotRoom: collectRoomSnapshot,
     budgetBlock: async (at) => {
       const limit = budget()
       const message = overBudget(await spentToday(dayOf(at), 'task'), limit)

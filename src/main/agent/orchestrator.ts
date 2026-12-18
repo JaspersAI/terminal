@@ -1,6 +1,7 @@
 import { ipcMain } from 'electron'
 import { CENTRAL_BUSY_ERROR } from '../../shared/agent/agent'
 import { askedIn, matchChoice } from '../../shared/agent/asking'
+import type { Citation } from '../../shared/agent/citations'
 import { CENTRAL_CHAT } from '../../shared/agent/history'
 import {
   isRoutingEffort,
@@ -9,12 +10,22 @@ import {
   type RoutingEffort,
   type WorkRouting,
 } from '../../shared/agent/model'
+import { roomSharing } from '../../shared/collab/collab'
 import { taskNote } from '../../shared/agent/transcript'
 import { EXCHANGES_MAX } from '../../shared/data/store'
 import { closedCallMessage, closedLoop } from '../../shared/loops/closed'
 import { addressed, LOOP_ID, loopName, NO_LOOPS } from '../../shared/loops/loops'
 import type { Turn } from '../../shared/llm/llm'
-import { TASK_EXCLUDED_TOOLS, type TaskCall } from '../../shared/tasks/tasks'
+import {
+  TASK_EXCLUDED_TOOLS,
+  TASK_MAX_ROUNDS,
+  TASK_MAX_RUN_TOKENS,
+  TASK_WHOLE_MAX,
+  taskObserveOf,
+  taskTargetRoomOf,
+  type TaskCall,
+  type TaskObserve,
+} from '../../shared/tasks/tasks'
 import { answerQuestion, withoutSecretPrompts } from '../actions'
 import { readOnly } from '../collab/collab'
 import { recordRun } from '../data/store'
@@ -24,14 +35,14 @@ import { getState, update } from '../state'
 import { expandSlash } from '../skills/skills'
 import { agentLoop } from './agent'
 import { parseAttachment } from './attachments'
-import { callOff, loopHistory, handOver, roomSaid, runLoop, sendToLoop, setRoomDoneHook } from './loop'
+import { callOff, loopHistory, handOver, roomLogTaskReply, runLoop, setRoomDoneHook, withRoomTurn } from './loop'
 import { NEW_THREAD, userRequest } from './request'
 import { routerTools } from './router'
-import { findTool, orchestratorTools } from './tools'
+import { findTool, orchestratorTools, taskTools } from './tools'
 import type { Tool, ToolContext } from './tools/types'
 import { createCentralLock } from './utils/central-lock'
 import { inBackground } from './utils/lanes'
-import { orchestratorPrompt, stateNow, taskPreface } from './utils/prompt'
+import { orchestratorPrompt, stateNow, taskPrompt, taskStateNow } from './utils/prompt'
 import { begin, ended, running, stop, stopAsked } from './utils/runs'
 import { configured, modelFor } from './utils/settings'
 import {
@@ -152,18 +163,24 @@ function run(input: string, ask?: string, composerEffort?: RoutingEffort | null)
 /** What a task's run is not offered, and a task's call may not name: a key nobody is there to paste, and tasks that make tasks. */
 const EXCLUDED = new Set<string>(TASK_EXCLUDED_TOOLS)
 
-/** What the scheduler hands the orchestrator for a task without a call. */
+/** What the scheduler hands the orchestrator for a scheduled LLM task run. */
 export interface TaskRequest {
   id: string
   instructions: string
   workspaceId: string
-  /** The room the task belongs to (`f3`), whose agent runs it; none for the orchestrator. */
+  /** Optional single target room (`f3`) whose views this task may edit. */
+  targetRoomId?: string
+  /** Legacy alias for `targetRoomId`. */
   roomId?: string
+  /** Observed room scope across tabs. */
+  observe?: TaskObserve
+  /** Compact persisted working-memory note from earlier runs (framed as untrusted data). */
+  priorNote?: string
   /** A model on the configured provider, or null for whatever the app is set to. */
   model?: string | null
-  /** Semantic model class (`fast | main | code`) for standalone scheduled tasks. */
+  /** Semantic model class (`fast | main | code`). */
   modelClass?: ModelClass | null
-  /** Reasoning effort (`low | medium | high`) for standalone scheduled tasks. */
+  /** Reasoning effort (`low | medium | high`). */
   effort?: RoutingEffort | null
   /** The scripts the user allowed this task, which the run is told so it can pass one to the letter. */
   commands?: readonly string[]
@@ -171,93 +188,187 @@ export interface TaskRequest {
   manual?: boolean
 }
 
-/** What a task's run said, and whether a room's conversation already has it. */
+/** What a task's bounded run produced, including usage and persisted metadata. */
 export interface TaskAskResult {
   text: string
-  /** The run was a room's, or handed its work to rooms: what it said is in their conversations already. */
+  /** Always false for unified bounded runs; kept for compatibility with routeTaskOutput. */
   inRoom: boolean
+  /** True when skipped cleanly (e.g. target room is currently closed). */
+  skipped?: boolean
+  citations?: Citation[]
+  steps?: string[]
+  inputTokens?: number
+  outputTokens?: number
+  hitLimit?: boolean
+  observedRooms?: string[]
+  /** Updated working-memory note if the task called `update_task_note`. */
+  updatedNote?: string
 }
 
 /**
- * A scheduled task's instructions, as a request. A room's task is its room's agent's, in its tile and
- * its conversation; a room that is closed skips the run. Any other is a fresh orchestrator thread, the
- * task's workspace as the grid, and none of the tools a task may not have. It routes as the user's
- * does, and work it starts or sends to runs on this task's limits (`request.ts`). A call under it on a
- * connection missing its key fails rather than opening the key field. Resolves with the reply, which
- * the scheduler puts in the chat unless rooms have it already.
+ * Resolves the concrete room ids a task observes right now across all tabs, enforcing shared-room
+ * privacy so a task targeting a shared room never reads private rooms.
+ */
+export function resolveObservedRoomIds(
+  task: Pick<TaskRequest, 'observe' | 'targetRoomId' | 'roomId'>,
+  sharedTargetOnly = false,
+): string[] {
+  const target = taskTargetRoomOf(task)
+  if (sharedTargetOnly && target) return [target]
+  const observe = taskObserveOf(task)
+  if (observe.kind === 'none') return []
+  if (observe.kind === 'rooms') return observe.roomIds
+  const state = getState()
+  return Object.values(state.loops)
+    .flatMap((one) => one.list.map((loop) => loop.id))
+    .sort()
+}
+
+/**
+ * Unified bounded scheduled LLM task runner:
+ * - Every scheduled LLM task executes centrally on a fresh, single-run, bounded thread (never
+ *   appending to `CENTRAL_CHAT` or any room's persistent thread).
+ * - Hard per-run caps: `TASK_MAX_ROUNDS`, `TASK_WHOLE_MAX`, and `TASK_MAX_RUN_TOKENS` (soft-landing
+ *   with a tool-free final answer round).
+ * - When `targetRoomId` is set on a locally owned open room, acquires that room's turn lock
+ *   (`withRoomTurn`) and offers target-confined `VIEW_TOOLS` alongside cross-room read tools.
+ * - Resolves room `modelClass`, `effort`, `model`, `brief`, `systemPrompt`, and `plugins` at run time.
  */
 export function runTask(task: TaskRequest): Promise<TaskAskResult> {
   return inBackground(async () => {
     if (jaspersWakeDelayMs() > 0) {
       throw new Error('Cannot refresh Jaspers sign-in while the computer is sleeping or waking.')
     }
-    // A /name in the instructions is the skill's own text by the time a model reads it, in this run
-    // and in work this run hands on.
-    const said = expandSlash(task.instructions) ?? task.instructions
-    if (task.roomId) {
-      const room = task.roomId
-      const ownerTabId = findRoomTab(getState(), room)
-      const loops = ownerTabId ? (getState().loops[ownerTabId] ?? NO_LOOPS) : NO_LOOPS
-      if (ownerTabId && loops.list.some((one) => one.id === room)) {
-        // Room-affiliated tasks inherit their room's modelClass so `request.ts` shares the room's
-        // warm prefix cache instead of running `portableFork` on a stripped history.
-        const text = await sendToLoop(ownerTabId, room, {
-          written: said,
-          task: task.id,
-          manualTask: task.manual,
-          model: task.model,
-          routing: { surface: 'task' },
-        })
-        return { text, inRoom: true }
+    const saidText = expandSlash(task.instructions) ?? task.instructions
+    const state = getState()
+    const targetRoomId = taskTargetRoomOf(task)
+    let targetTabId: string | undefined
+    let targetLoop: (typeof state.loops)[string]['list'][number] | undefined
+    let isSharedTarget = false
+    let canEditTargetViews = false
+
+    if (targetRoomId) {
+      targetTabId = findRoomTab(state, targetRoomId)
+      const loops = targetTabId ? (state.loops[targetTabId] ?? NO_LOOPS) : NO_LOOPS
+      targetLoop = loops.list.find((one) => one.id === targetRoomId)
+      if (!targetLoop) {
+        if (closedLoop(loops, targetRoomId)) {
+          return {
+            text: '',
+            inRoom: false,
+            skipped: true,
+            citations: [],
+            steps: [],
+            inputTokens: 0,
+            outputTokens: 0,
+            hitLimit: false,
+            observedRooms: [],
+          }
+        }
+        throw new Error(`Unknown room ${loopName(targetRoomId)}.`)
       }
-      if (closedLoop(loops, room)) return { text: '', inRoom: true }
-      throw new Error(`Unknown room ${loopName(room)}.`)
+      const ws = state.workspaces.find((w) => w.id === targetTabId)
+      isSharedTarget = roomSharing(state.collab, ws, targetLoop) !== null
+      // Teammate replicas are strictly watch-only: never offer local view mutation tools.
+      canEditTargetViews = !targetLoop.replica
     }
-    // Standalone tasks start on a fresh 1-turn thread, defaulting to `fast` + `low` unless overridden.
+
+    const observedRooms = resolveObservedRoomIds(task, isSharedTarget)
+    const ownerTabId = targetTabId ?? task.workspaceId
     const config = configured({
-      model: task.model,
-      modelClass: task.modelClass ?? 'fast',
-      effort: task.effort ?? 'low',
+      model: task.model ?? targetLoop?.model ?? null,
+      modelClass: task.modelClass ?? targetLoop?.modelClass ?? 'fast',
+      effort: task.effort ?? targetLoop?.effort ?? 'low',
       surface: 'task',
     })
-    const history: Turn[] = [{ role: 'user', text: said, context: stateNow(task.workspaceId) }]
-    const entry = begin(task.manual ? 'user' : 'task', task.workspaceId, `task ${task.id}`, task.instructions)
-    let handed = false
-    const context: ToolContext = {
-      runId: entry.runId,
+
+    const promptOptions = {
+      taskId: task.id,
       workspaceId: task.workspaceId,
-      // A run of its own, so nothing a task was allowed once carries into the next run.
-      conversationId: `task ${task.id} ${entry.runId}`,
-      task: task.id,
-      ...(task.manual ? { manualTask: true } : {}),
-      // What work this run starts is handed: the task's words, which nobody typed.
-      asked: said,
-      signal: entry.controller.signal,
-      ...threadReads(history),
-      // The instructions sit in a user's turn, and nobody typed them.
-      userSaid: () => false,
-      handedToRoom: () => {
-        handed = true
-      },
+      observedRoomIds: observedRooms,
+      ...(canEditTargetViews && targetRoomId ? { targetRoomId, targetTabId: ownerTabId } : {}),
+      ...(task.priorNote ? { priorNote: task.priorNote } : {}),
+      commands: getState().proMode.enabled ? (task.commands ?? []) : [],
     }
-    const text = await ended(
-      entry,
-      withoutSecretPrompts(() =>
-        agentLoop({
-          run: entry,
-          label: `task ${task.id} `,
-          config,
-          history,
-          context,
-          prompt: orchestratorPrompt(task.workspaceId, [
-            taskPreface(task.id, getState().proMode.enabled ? task.commands : undefined),
-          ]),
-          tools: () => tools(context).filter((t) => !EXCLUDED.has(t.name)),
-          quiet: false,
-        }),
-      ),
-    )
-    return { text, inRoom: handed }
+
+    const executeRun = async (): Promise<TaskAskResult> => {
+      const history: Turn[] = [{ role: 'user', text: saidText, context: taskStateNow(promptOptions) }]
+      const entry = begin(task.manual ? 'user' : 'task', ownerTabId, `task ${task.id}`, task.instructions)
+      let updatedNote: string | undefined
+      let summary = {
+        input: 0,
+        output: 0,
+        rounds: 0,
+        hitLimit: false,
+        citations: [] as Citation[],
+        steps: [] as string[],
+      }
+      const context: ToolContext = {
+        runId: entry.runId,
+        workspaceId: ownerTabId,
+        ...(canEditTargetViews && targetRoomId ? { loop: targetRoomId } : {}),
+        conversationId: `task ${task.id} ${entry.runId}`,
+        task: task.id,
+        ...(task.manual ? { manualTask: true } : {}),
+        asked: saidText,
+        signal: entry.controller.signal,
+        ...threadReads(history),
+        userSaid: () => false,
+      }
+      const text = await ended(
+        entry,
+        withoutSecretPrompts(() =>
+          agentLoop({
+            run: entry,
+            label: `task ${task.id} `,
+            config,
+            history,
+            context,
+            prompt: taskPrompt(promptOptions),
+            tools: () =>
+              taskTools(context, {
+                targetRoomId: canEditTargetViews ? targetRoomId : undefined,
+                onNote: (note) => {
+                  updatedNote = note
+                },
+              }),
+            rounds: TASK_MAX_ROUNDS,
+            wholeMax: TASK_WHOLE_MAX,
+            maxRunTokens: TASK_MAX_RUN_TOKENS,
+            onUsage: (u) => {
+              summary = u
+            },
+            quiet: false,
+          }),
+        ),
+      )
+      return {
+        text,
+        inRoom: false,
+        citations: summary.citations,
+        steps: summary.steps,
+        inputTokens: summary.input,
+        outputTokens: summary.output,
+        hitLimit: summary.hitLimit,
+        observedRooms,
+        ...(updatedNote !== undefined ? { updatedNote } : {}),
+      }
+    }
+
+    if (canEditTargetViews && targetRoomId) {
+      return withRoomTurn(ownerTabId, targetRoomId, executeRun, {
+        text: '',
+        inRoom: false,
+        skipped: true,
+        citations: [],
+        steps: [],
+        inputTokens: 0,
+        outputTokens: 0,
+        hitLimit: false,
+        observedRooms,
+      })
+    }
+    return executeRun()
   })
 }
 
@@ -316,10 +427,19 @@ export async function said(workspaceId: string, note: string, text: string): Pro
   return true
 }
 
-/** A task's reply, into its affiliated room's thread when `roomId` is set, else Central's. */
-export function taskSaid(workspaceId: string, task: string, text: string, roomId?: string): Promise<boolean> {
-  if (roomId) return roomSaid(roomId, taskNote(task), text)
-  return said(workspaceId, taskNote(task), text)
+/**
+ * Logs a scheduled task's reply strictly into its target room's visible exchange log (never into
+ * `CENTRAL_CHAT` and never into the room's model thread).
+ */
+export function taskSaid(
+  _workspaceId: string,
+  task: string,
+  text: string,
+  roomId?: string | null,
+  citations?: Citation[],
+): Promise<boolean> {
+  if (!roomId) return Promise.resolve(false)
+  return roomLogTaskReply(roomId, task, taskNote(task), text, citations)
 }
 
 /** A tile's element id, which a message for a tile names it by. */

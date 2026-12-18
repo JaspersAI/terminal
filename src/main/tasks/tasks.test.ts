@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { BUDGET_NOTE, dayOf, nextLocalDayStart, overBudget } from '../../shared/agent/budget.ts'
 import { CENTRAL_CHAT } from '../../shared/agent/history.ts'
 import { STARTUP_GRACE_MS, taskStatus, type Task } from '../../shared/tasks/tasks.ts'
+import { buildObservationSnapshot, type RoomSnapshotInput } from '../../shared/tasks/watch.ts'
 
 interface FakeMainState {
   workspaces: { id: string; name: string }[]
@@ -36,6 +37,18 @@ const stateListeners = new Set<(after: FakeMainState, before: FakeMainState) => 
 const fakeNotices: { plugin: string; text: string; chat?: string }[] = []
 const fakeFiledNotices: { plugin: string; text: string }[] = []
 const fakeWatches = new Map<string, string>()
+const fakeTaskRuns: Record<string, unknown>[] = []
+const fakeTaskMemories = new Map<
+  string,
+  {
+    taskId: string
+    updatedAt: number
+    note: string
+    lastReadAt: number
+    lastAlertHash: string | null
+    lastModelAt: number | null
+  }
+>()
 
 function harnessUpdate(fn: (s: FakeMainState) => FakeMainState): void {
   const prev = fakeState
@@ -64,6 +77,31 @@ function harnessUpdate(fn: (s: FakeMainState) => FakeMainState): void {
     fakeWatches.set(task, text)
     return { previous: previous !== null ? { text: previous } : null }
   },
+  readWatch: async (task: string) => {
+    const text = fakeWatches.get(task)
+    return text !== undefined ? { task, at: Date.now(), text } : null
+  },
+  commitWatch: async ({ task, text }: { task: string; at: number; text: string }) => {
+    fakeWatches.set(task, text)
+  },
+  recordTaskRun: async (run: Record<string, unknown>) => {
+    fakeTaskRuns.push(run)
+    return fakeTaskRuns.length
+  },
+  getTaskMemory: async (taskId: string) => fakeTaskMemories.get(taskId) ?? null,
+  saveTaskMemory: async (patch: { taskId: string; updatedAt?: number; note?: string; lastModelAt?: number | null }) => {
+    const existing = fakeTaskMemories.get(patch.taskId)
+    const next = {
+      taskId: patch.taskId,
+      updatedAt: patch.updatedAt ?? Date.now(),
+      note: patch.note !== undefined ? patch.note : (existing?.note ?? ''),
+      lastReadAt: existing?.lastReadAt ?? 0,
+      lastAlertHash: existing?.lastAlertHash ?? null,
+      lastModelAt: patch.lastModelAt !== undefined ? patch.lastModelAt : (existing?.lastModelAt ?? null),
+    }
+    fakeTaskMemories.set(patch.taskId, next)
+    return next
+  },
   clearTaskNote: async () => null,
   forgetTaskData: async () => undefined,
   markTaskRead: async () => ({}),
@@ -81,7 +119,7 @@ function installHooks(): void {
     `const h = globalThis.__tasksTestHarness; export const addNotice = h.addNotice; export const fileNotice = h.fileNotice;`,
   )}`
   const storeStub = `data:text/javascript,${encodeURIComponent(
-    `const h = globalThis.__tasksTestHarness; export const watch = h.watch; export const clearTaskNote = h.clearTaskNote; export const forgetTaskData = h.forgetTaskData; export const markTaskRead = h.markTaskRead; export const taskUnreadCounts = h.taskUnreadCounts;`,
+    `const h = globalThis.__tasksTestHarness; export const watch = h.watch; export const readWatch = h.readWatch; export const commitWatch = h.commitWatch; export const recordTaskRun = h.recordTaskRun; export const getTaskMemory = h.getTaskMemory; export const saveTaskMemory = h.saveTaskMemory; export const clearTaskNote = h.clearTaskNote; export const forgetTaskData = h.forgetTaskData; export const markTaskRead = h.markTaskRead; export const taskUnreadCounts = h.taskUnreadCounts;`,
   )}`
 
   registerHooks({
@@ -117,7 +155,7 @@ after(() => {
 })
 
 async function flushMicrotasks(): Promise<void> {
-  for (let i = 0; i < 8; i++) await Promise.resolve()
+  for (let i = 0; i < 24; i++) await Promise.resolve()
 }
 
 test('exhausted daily budget pauses LLM tasks with one notice, leaves call and quiet watch tasks running, preserves watch deltas, and auto-resumes next day or on budget raise', async (t: TestContext) => {
@@ -501,5 +539,146 @@ test('concurrent budget exhaustion emits exactly one Central warning and falls b
   await flushMicrotasks()
   assert.equal(fakeNotices.length, 1, 'falls back to one plain notice when Central could not file the warning')
   assert.equal(fakeNotices[0]!.chat, undefined)
+  scheduler.stopTasks()
+})
+
+test('room-observing watch spends zero model tokens across 100 unchanged intervals, retries on failure without losing changes, absorbs target self-writes while catching concurrent edits, enforces cooldown, injects working memory, and routes alerts quietly via fileNotice', async (t: TestContext) => {
+  const startEpoch = Date.parse('2026-12-01T10:00:00Z')
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: startEpoch })
+
+  const advance = async (ms: number): Promise<void> => {
+    const step = 15_000
+    let remaining = ms
+    while (remaining > 0) {
+      const chunk = Math.min(remaining, step)
+      t.mock.timers.tick(chunk)
+      await flushMicrotasks()
+      remaining -= chunk
+    }
+  }
+
+  fakeNotices.length = 0
+  fakeFiledNotices.length = 0
+  fakeWatches.clear()
+  fakeTaskRuns.length = 0
+  fakeTaskMemories.clear()
+  fakeState = {
+    ...fakeState,
+    tasks: [],
+    taskSeq: 0,
+    budgets: { dailyTokens: 1_000_000 },
+  }
+
+  let room1Result = 'Initial rates'
+  let room2Result = 'Initial energy'
+  let failNextAsk = false
+  let modelCalls = 0
+  const seenPriorNotes: (string | undefined)[] = []
+  const roomLogs: { roomId: string; reply: string }[] = []
+
+  const makeRoom = (roomId: string, lastResult: string): RoomSnapshotInput => ({
+    roomId,
+    open: true,
+    lastResult,
+    failures: 0,
+    latestExchangeId: 1,
+    panels: [
+      { id: `p-${roomId}`, view: 'core/table', summary: lastResult, text: lastResult, output: { v: lastResult } },
+    ],
+  })
+
+  scheduler.startTasks({
+    toolExists: () => true,
+    runCall: async () => 'ok',
+    snapshotObservation: async () => ({
+      snapshot: buildObservationSnapshot([makeRoom('f1', room1Result), makeRoom('f2', room2Result)]),
+      roomIds: ['f1', 'f2'],
+    }),
+    snapshotRoom: async (roomId) => (roomId === 'f1' ? makeRoom('f1', room1Result) : makeRoom('f2', room2Result)),
+    runAsk: async (req) => {
+      modelCalls++
+      seenPriorNotes.push(req.priorNote)
+      if (failNextAsk) {
+        failNextAsk = false
+        throw new Error('temporary network glitch')
+      }
+      // Simulate the task updating its target room f1's view AND a concurrent change landing in f2!
+      if (room1Result === 'Rates spiked') {
+        room1Result = 'Rates spiked (charted by task)'
+        room2Result = 'Energy moved during run'
+      }
+      return {
+        text: `Consolidated update #${modelCalls}`,
+        inRoom: false,
+        inputTokens: 1500,
+        outputTokens: 200,
+        hitLimit: false,
+        observedRooms: ['f1', 'f2'],
+        updatedNote: `Reported update #${modelCalls}`,
+      }
+    },
+    intoChat: async (_ws, _task, reply, roomId) => {
+      if (roomId) roomLogs.push({ roomId, reply })
+      return true
+    },
+  })
+
+  await advance(STARTUP_GRACE_MS)
+
+  const watchTask = scheduler.scheduleTask(
+    {
+      workspaceId: 'ws-1',
+      kind: 'watch',
+      observe: { kind: 'rooms', roomIds: ['f1', 'f2'] },
+      targetRoomId: 'f1',
+      cooldownMs: 120_000,
+      instructions: 'Monitor Rates and Energy rooms and update f1',
+      executeAt: Date.now() + 30_000,
+      every: 30_000,
+      at: null,
+      speak: 'changed',
+      call: null,
+    },
+    Date.now(),
+  )
+
+  // 100 unchanged intervals -> 0 model calls, 0 notices!
+  await advance(101 * 30_000)
+  assert.equal(modelCalls, 0, '100 unchanged watch intervals must spend zero model calls')
+  assert.equal(fakeNotices.length, 0, 'scheduled watch never injects into Central composer notices')
+  assert.equal(fakeFiledNotices.length, 0, 'quiet watch sends no Inbox alerts')
+
+  // Change arrives, first LLM attempt fails -> baseline MUST NOT commit, so next tick retries and succeeds!
+  room1Result = 'Rates spiked'
+  failNextAsk = true
+  await advance(30_000)
+  assert.equal(modelCalls, 1)
+  assert.equal(fakeFiledNotices.length, 0, 'short-interval task waits for 2nd consecutive failure before alerting')
+
+  // Next tick retries because baseline was not committed on failure:
+  await advance(30_000)
+  assert.equal(modelCalls, 2)
+  assert.equal(fakeNotices.length, 0, 'speaking task never calls addNotice (keeps Central command bar quiet)')
+  assert.equal(fakeFiledNotices.length, 1, 'speaking task routes alert through fileNotice (Inbox + OS)')
+  assert.match(fakeFiledNotices[0]!.text, /Consolidated update #2/)
+  assert.equal(roomLogs.length, 1, 'target-room task writes reply to target room display log')
+  assert.equal(roomLogs[0]!.roomId, 'f1')
+
+  // Because room2Result changed concurrently during call #2, the next tick sees f2's change,
+  // but cooldownMs (120s) holds it back until 120s have passed since call #2 — without losing f2's change!
+  await advance(30_000)
+  assert.equal(modelCalls, 2, 'cooldown prevents immediate model invocation')
+  await advance(90_000)
+  assert.equal(modelCalls, 3, 'pending concurrent change in f2 fires after cooldown expires')
+  assert.equal(seenPriorNotes[2], 'Reported update #2', 'prior working-memory note is injected into next run')
+
+  // Verify next tick is quiet again (f1 self-edit was absorbed, f2 committed after call #3):
+  await advance(150_000)
+  assert.equal(modelCalls, 3, 'no re-trigger after baselines commit')
+
+  // Verify SQLite task_runs recorded both unchanged (0 tokens) and spoken runs (1500/200 tokens):
+  const runsForTask = fakeTaskRuns.filter((r) => r.taskId === watchTask.id)
+  assert.ok(runsForTask.some((r) => r.status === 'unchanged' && r.inputTokens === 0 && r.outputTokens === 0))
+  assert.ok(runsForTask.some((r) => r.status === 'ok' && r.inputTokens === 1500 && r.outputTokens === 200))
   scheduler.stopTasks()
 })

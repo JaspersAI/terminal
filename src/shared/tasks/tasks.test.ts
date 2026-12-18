@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import { ORCHESTRATOR_TOOLS } from '../loops/loops.ts'
 import {
   afterRun,
+  allowedTaskToolNames,
   checkCommands,
   checkRoomId,
   checkTaskInput,
@@ -1172,4 +1173,32 @@ test('explicit task kind, observe scope, watchSql, targetRoomId mirroring, migra
   assert.equal(taskNeedsEdit({ instructions: 'Use update_room on room_3 to refresh', call: null }), 'update_room')
   assert.equal(taskNeedsEdit({ instructions: 'Call create_room for daily digest', call: null }), 'create_room')
   assert.equal(taskNeedsEdit({ instructions: 'Read room_3 and summarize', call: null }), null)
+})
+
+test('allowedTaskToolNames is strictly fail-closed on view tools and excludes router handoff tools', () => {
+  const withoutTarget = allowedTaskToolNames(undefined, undefined)
+  assert.equal(withoutTarget.has('read_room'), true)
+  assert.equal(withoutTarget.has('search_rooms'), true)
+  assert.equal(withoutTarget.has('place_view'), false)
+  assert.equal(withoutTarget.has('set'), false)
+  assert.equal(withoutTarget.has('remove_element'), false)
+  assert.equal(withoutTarget.has('update_room'), false)
+  assert.equal(withoutTarget.has('create_room'), false)
+
+  // Fail-closed: targetRoomId set without matching contextLoop still withholds view tools.
+  const mismatched = allowedTaskToolNames('f3', undefined)
+  assert.equal(mismatched.has('place_view'), false)
+  assert.equal(mismatched.has('set'), false)
+
+  // Bound targetRoomId === contextLoop grants target-confined view tools while keeping cross-room reads and excluding build_plugin/router tools.
+  const bound = allowedTaskToolNames('f3', 'f3')
+  assert.equal(bound.has('read_room'), true)
+  assert.equal(bound.has('search_rooms'), true)
+  assert.equal(bound.has('place_view'), true)
+  assert.equal(bound.has('set'), true)
+  assert.equal(bound.has('use_browser'), true)
+  assert.equal(bound.has('remove_element'), true)
+  assert.equal(bound.has('build_plugin'), false)
+  assert.equal(bound.has('update_room'), false)
+  assert.equal(bound.has('create_room'), false)
 })
