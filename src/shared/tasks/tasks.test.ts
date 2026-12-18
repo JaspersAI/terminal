@@ -9,9 +9,11 @@ import {
   clearExpiredBudgetPauses,
   hasPendingBudgetTaskBefore,
   isBudgetPaused,
+  isRoomOrSqlWatch,
   missingInRun,
   needsShellInRun,
   nextAfterBudgetReset,
+  normalizeLoadedTask,
   pauseTasksForDailyBudget,
   resumeBudgetPausedTasks,
   routeTaskOutput,
@@ -19,6 +21,12 @@ import {
   TASK_EXCLUDED_TOOLS,
   TASK_MODEL_MAX,
   TASK_PRO_MODE_OFF,
+  taskKindOf,
+  taskNeedsEdit,
+  taskObserveOf,
+  taskSpeaks,
+  taskTargetRoomOf,
+  usesModelAlways,
   computeNext,
   dueTasks,
   earliestNext,
@@ -865,31 +873,28 @@ test('a room is named as room_3, loop_3, or f3 and kept as f3; nothing, null, or
   assert.equal('roomId' in checkTaskInput({ ...base, instructions: 'Tell me what room_73 found' }, ok), false)
 })
 
-test("a room's task says what it found in that room alone, a failure is a notice wherever, and Central's goes on as before", () => {
-  // A room's task: its words go to its room and nowhere else, and nothing when it has nothing to say.
+test('scheduled task replies route quietly to Inbox alerts (never CENTRAL_CHAT) and optional target-room display log', () => {
+  // A task targeting a room: alerts go to Inbox + optional room display log, never to CENTRAL_CHAT.
   const bound = task({ id: 't10', roomId: 'f110', call: null, instructions: 'Post daily intelligence brief' })
   assert.deepEqual(routeTaskOutput('t10', bound, { ok: true, result: '### Morning Brief', changed: false }), {
-    kind: 'room',
-    roomId: 'f110',
+    kind: 'alert',
+    notice: 't10: ### Morning Brief',
+    roomLog: 'f110',
   })
   assert.deepEqual(routeTaskOutput('t10', bound, { ok: true, result: '   ', changed: false }), { kind: 'none' })
-  // It ran in the room, or handed its work to rooms: their conversations have it already.
   assert.deepEqual(routeTaskOutput('t10', bound, { ok: true, result: 'Done.', changed: false, inRoom: true }), {
-    kind: 'none',
-  })
-  const handing = task({ id: 't28', call: null, instructions: 'Update both sentiment rooms' })
-  assert.deepEqual(routeTaskOutput('t28', handing, { ok: true, result: 'Updated.', changed: false, inRoom: true }), {
-    kind: 'none',
+    kind: 'alert',
+    notice: 't10: Done.',
   })
 
-  // A failure is the app's to say, so it is a notice for a room's task too, by the rule any task's is.
+  // A failure is an Inbox alert wherever the task belongs.
   const once = { ...bound, every: null }
   assert.deepEqual(routeTaskOutput('t10', once, { ok: false, result: 'timeout', changed: false }), {
-    kind: 'central',
+    kind: 'alert',
     notice: 't10 failed: timeout',
   })
 
-  // A watch of a room's: quiet while nothing changed, in its room when something did.
+  // A watch targeting a room: quiet while nothing changed, alert + room log when something did.
   const roomWatch = task({
     id: 't30',
     roomId: 'f110',
@@ -898,14 +903,15 @@ test("a room's task says what it found in that room alone, a failure is a notice
   })
   assert.deepEqual(routeTaskOutput('t30', roomWatch, { ok: true, result: '[]', changed: false }), { kind: 'none' })
   assert.deepEqual(routeTaskOutput('t30', roomWatch, { ok: true, result: 'New 8-K filed', changed: true }), {
-    kind: 'room',
-    roomId: 'f110',
+    kind: 'alert',
+    notice: 't30: New 8-K filed',
+    roomLog: 'f110',
   })
 
-  // Central's task, even one whose words name a room, says it in Central's chat with a notice.
+  // A standalone/cross-room task alerts Inbox without a roomLog and never routes to CENTRAL_CHAT.
   const centralTask = task({ id: 't31', call: null, instructions: 'Tell me what room_73 found' })
   assert.deepEqual(routeTaskOutput('t31', centralTask, { ok: true, result: 'It found 3 leads.', changed: false }), {
-    kind: 'central',
+    kind: 'alert',
     notice: 't31: It found 3 leads.',
   })
 })
@@ -1106,4 +1112,64 @@ test('a task with a daily market-hours window checks every + until, computes slo
   // When paused for daily budget exhaustion mid-afternoon, nextAfterBudgetReset resumes at 09:30 EST next trading day.
   const paused = pauseTasksForDailyBudget([windowed], Date.parse('2026-11-25T05:00:00Z'))
   assert.equal(paused[0]?.nextAt, Date.parse('2026-11-25T14:30:00Z'))
+})
+
+test('explicit task kind, observe scope, watchSql, targetRoomId mirroring, migration, and router-tool edit warnings', () => {
+  const ok = { toolExists: () => true }
+  const base = {
+    workspaceId: 'ws-1',
+    instructions: 'Summarize material changes across watched rooms',
+    executeAt: T0,
+    every: 30 * S,
+    at: null,
+    speak: 'changed' as const,
+    call: null,
+  }
+
+  // Room-observing watch works without a call and allows 15s+ interval.
+  const roomWatch = checkTaskInput(
+    { ...base, kind: 'watch', observe: { kind: 'rooms', roomIds: ['room_1', 'room_2', 'f1'] } },
+    ok,
+  )
+  assert.equal(roomWatch.kind, 'watch')
+  assert.deepEqual(roomWatch.observe, { kind: 'rooms', roomIds: ['f1', 'f2'] })
+  assert.equal(isRoomOrSqlWatch(roomWatch), true)
+  assert.equal(usesModelAlways(roomWatch), false)
+  assert.equal(taskSpeaks(roomWatch), true)
+
+  // SQL watch accepts read-only SELECT/WITH and rejects writes or multi-statements.
+  const sqlWatch = checkTaskInput(
+    {
+      ...base,
+      kind: 'watch',
+      observe: { kind: 'none' },
+      watchSql: 'SELECT source, count(*) FROM runs GROUP BY source',
+    },
+    ok,
+  )
+  assert.equal(sqlWatch.kind, 'watch')
+  assert.equal(isRoomOrSqlWatch(sqlWatch), true)
+  assert.throws(() => checkTaskInput({ ...base, kind: 'watch', watchSql: 'DELETE FROM runs' }, ok), /Only SELECT/)
+  assert.throws(
+    () => checkTaskInput({ ...base, kind: 'watch', observe: { kind: 'none' } }, ok),
+    /needs a call, watchSql, or observed rooms/,
+  )
+
+  // Target room mirrors roomId for rollback compatibility and defaults observe to [targetRoomId].
+  const targeted = checkTaskInput({ ...base, kind: 'ask', every: MIN, speak: 'always', targetRoomId: 'room_9' }, ok)
+  assert.equal(targeted.targetRoomId, 'f9')
+  assert.equal(targeted.roomId, 'f9')
+  assert.deepEqual(targeted.observe, { kind: 'rooms', roomIds: ['f9'] })
+
+  // Legacy roomId task migrates cleanly on load without losing target or kind.
+  const migrated = normalizeLoadedTask(task({ id: 't90', roomId: 'f4', call: null, speak: 'always' }))
+  assert.equal(taskKindOf(migrated), 'ask')
+  assert.equal(taskTargetRoomOf(migrated), 'f4')
+  assert.equal(migrated.roomId, 'f4')
+  assert.deepEqual(taskObserveOf(migrated), { kind: 'rooms', roomIds: ['f4'] })
+
+  // Legacy tasks naming removed router tools are flagged as needing edit.
+  assert.equal(taskNeedsEdit({ instructions: 'Use update_room on room_3 to refresh', call: null }), 'update_room')
+  assert.equal(taskNeedsEdit({ instructions: 'Call create_room for daily digest', call: null }), 'create_room')
+  assert.equal(taskNeedsEdit({ instructions: 'Read room_3 and summarize', call: null }), null)
 })

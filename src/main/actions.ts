@@ -93,7 +93,7 @@ import {
   type SecretRequest,
 } from '../shared/state'
 import { isTabColor, reorderTabs } from '../shared/tabs/tabs'
-import type { TaskCall, TaskInput, TaskPatch } from '../shared/tasks/tasks'
+import type { TaskCall, TaskInput, TaskKind, TaskObserve, TaskPatch } from '../shared/tasks/tasks'
 import { connectionsOf } from './plugins/connections'
 import { secretProgress, secretRefs, type SecretProgress } from '../shared/plugins/connections'
 import { unsetRequiredSecret } from '../shared/plugins/plugins'
@@ -1791,6 +1791,22 @@ function asBoolean(value: unknown): boolean {
   throw new Error('Expected true or false.')
 }
 
+function asTaskKind(value: unknown): TaskKind | undefined {
+  return value === 'call' || value === 'ask' || value === 'watch' ? value : undefined
+}
+
+function asTaskObserve(value: unknown): TaskObserve | null | undefined {
+  if (value === undefined) return undefined
+  if (value === null) return null
+  if (!isRecord(value)) throw new Error('observe must be { kind: "none" | "all_rooms" | "rooms" }.')
+  if (value.kind === 'none') return { kind: 'none' }
+  if (value.kind === 'all_rooms') return { kind: 'all_rooms' }
+  if (value.kind === 'rooms' && Array.isArray(value.roomIds)) {
+    return { kind: 'rooms', roomIds: value.roomIds.filter((id): id is string => typeof id === 'string') }
+  }
+  throw new Error('observe must be { kind: "none" | "all_rooms" | "rooms", roomIds?: string[] }.')
+}
+
 /** The shape only; scheduleTask checks the meaning. */
 function asTaskInput(value: unknown): TaskInput {
   if (
@@ -1800,9 +1816,16 @@ function asTaskInput(value: unknown): TaskInput {
     typeof value.executeAt === 'number' &&
     (value.every === null || typeof value.every === 'number')
   ) {
+    const kind = asTaskKind(value.kind)
+    const observe = asTaskObserve(value.observe)
     return {
       workspaceId: value.workspaceId,
+      ...(kind ? { kind } : {}),
+      ...(observe !== undefined ? { observe } : {}),
+      ...(typeof value.targetRoomId === 'string' ? { targetRoomId: value.targetRoomId } : {}),
       ...(typeof value.roomId === 'string' ? { roomId: value.roomId } : {}),
+      ...(typeof value.watchSql === 'string' || value.watchSql === null ? { watchSql: value.watchSql } : {}),
+      ...(typeof value.cooldownMs === 'number' || value.cooldownMs === null ? { cooldownMs: value.cooldownMs } : {}),
       instructions: value.instructions,
       executeAt: value.executeAt,
       every: value.every,
@@ -1820,7 +1843,13 @@ function asTaskPatch(value: unknown): TaskPatch {
   if (!isRecord(value)) throw new Error('patch must be an object.')
   const patch: TaskPatch = {}
   if (typeof value.workspaceId === 'string') patch.workspaceId = value.workspaceId
+  const kind = asTaskKind(value.kind)
+  if (kind) patch.kind = kind
+  if ('observe' in value) patch.observe = asTaskObserve(value.observe)
+  if (typeof value.targetRoomId === 'string' || value.targetRoomId === null) patch.targetRoomId = value.targetRoomId
   if (typeof value.roomId === 'string' || value.roomId === null) patch.roomId = value.roomId
+  if (typeof value.watchSql === 'string' || value.watchSql === null) patch.watchSql = value.watchSql
+  if (typeof value.cooldownMs === 'number' || value.cooldownMs === null) patch.cooldownMs = value.cooldownMs
   if (typeof value.instructions === 'string') patch.instructions = value.instructions
   if (typeof value.executeAt === 'number') patch.executeAt = value.executeAt
   if (value.every === null || typeof value.every === 'number') patch.every = value.every

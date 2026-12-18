@@ -20,7 +20,7 @@ import {
   type GridSize,
   type Rect,
 } from '../grid/grid.ts'
-import { panelTargetOfCall, type Task, type TaskCall } from '../tasks/tasks.ts'
+import { panelTargetOfCall, taskObserveOf, taskTargetRoomOf, type Task, type TaskCall } from '../tasks/tasks.ts'
 import {
   findAnyRoom,
   frameOf,
@@ -638,7 +638,8 @@ export function taskTargetsRoom(
   sourceTabId: string,
   sourceGrids?: Record<number, Grid>,
 ): boolean {
-  if (task.roomId !== undefined) return task.roomId === room.loop.id
+  const targetRoom = taskTargetRoomOf(task)
+  if (targetRoom !== undefined) return targetRoom === room.loop.id
   const elementIds = new Set(room.elements.map((e) => e.id))
   const panelIds = new Set(room.panels.flatMap((p) => [p.id, p.elementId]))
   const closedAt = [...(room.loop.log ?? [])].reverse().find((c) => c.change === 'closed')?.at
@@ -763,7 +764,8 @@ export function reopenRoomTasks(
 /**
  * When a tab (`closingTabId`) closes and its rooms are archived into `intoTabId`, keeps scheduled
  * tasks that belong to any of the archived rooms by moving them to `intoTabId` (renumbering any
- * element/panel ids that collided with `intoTabId`), while dropping tab-only tasks that belong to no room.
+ * element/panel ids that collided with `intoTabId`), and re-homes cross-tab / multi-room observed
+ * tasks onto `intoTabId` so every task keeps a valid home tab, while dropping tab-only tasks.
  */
 export function archiveTabTasks(
   tasks: readonly Task[],
@@ -779,13 +781,20 @@ export function archiveTabTasks(
   return tasks.flatMap((task) => {
     if (task.workspaceId !== closingTabId) return [task]
     const matched = rooms.find((r) => taskTargetsRoom(task, r.original, closingTabId, closingGrids))
-    if (!matched) return []
-    return [retargetTask(task, intoTabId, matched.ids, matched.panelIds)]
+    if (matched) return [retargetTask(task, intoTabId, matched.ids, matched.panelIds)]
+    const observe = taskObserveOf(task)
+    if (observe.kind === 'all_rooms' || (observe.kind === 'rooms' && observe.roomIds.length > 0)) {
+      return [{ ...task, workspaceId: intoTabId }]
+    }
+    return []
   })
 }
 
 /**
- * Removes scheduled tasks that target a permanently deleted room (`shut`) on `tabId`.
+ * Removes scheduled tasks that target a permanently deleted room (`shut`) on `tabId`. For tasks
+ * observing multiple rooms, prunes only the deleted room id without ever widening scope to
+ * `all_rooms`; if the deleted room was the sole observed room of a watch without a call/watchSql,
+ * removes that task too.
  */
 export function withoutRoomTasks(
   tasks: readonly Task[],
@@ -793,8 +802,27 @@ export function withoutRoomTasks(
   tabId: string,
   grids?: Record<number, Grid>,
 ): Task[] {
-  const next = tasks.filter((task) => !taskTargetsRoom(task, shut, tabId, grids))
-  return next.length === tasks.length ? (tasks as Task[]) : next
+  let changed = false
+  const next: Task[] = []
+  for (const task of tasks) {
+    if (taskTargetsRoom(task, shut, tabId, grids)) {
+      changed = true
+      continue
+    }
+    if (task.observe?.kind === 'rooms' && task.observe.roomIds.includes(shut.loop.id)) {
+      changed = true
+      const remaining = task.observe.roomIds.filter((id) => id !== shut.loop.id)
+      if (remaining.length === 0) {
+        if (!task.call && !task.watchSql) continue
+        next.push({ ...task, observe: { kind: 'none' } })
+      } else {
+        next.push({ ...task, observe: { kind: 'rooms', roomIds: remaining } })
+      }
+      continue
+    }
+    next.push(task)
+  }
+  return changed ? next : (tasks as Task[])
 }
 
 /**
@@ -988,10 +1016,10 @@ function ownRoom(
 
 /** Whether a room's agent (`currentLoopId`) or Central may change or cancel `task`: a room only its own, Central any task across tabs. */
 export function canAccessTask(
-  task: Pick<Task, 'workspaceId' | 'roomId'>,
+  task: Pick<Task, 'workspaceId' | 'roomId'> & Partial<Pick<Task, 'targetRoomId'>>,
   _workspaceId: string,
   currentLoopId?: string,
 ): boolean {
-  if (currentLoopId !== undefined) return task.roomId === currentLoopId
+  if (currentLoopId !== undefined) return taskTargetRoomOf(task) === currentLoopId
   return true
 }

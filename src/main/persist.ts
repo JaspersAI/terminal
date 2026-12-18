@@ -36,7 +36,7 @@ import { PRO_MODE_OFF, readProMode, type ProMode } from '../shared/app/pro-mode'
 import { EMPTY_COLLAB } from '../shared/collab/collab'
 import { readAllowedApps } from '../shared/plugins/apps'
 import { readSourceApprovals, type SourceApproval } from '../shared/plugins/approvals'
-import type { Task } from '../shared/tasks/tasks'
+import { normalizeLoadedTask, type Task } from '../shared/tasks/tasks'
 import { checkWindows, MAIN_WINDOW, restoreStoredGrids } from '../shared/grid/windows'
 import bundledTerms from '../../build/license.txt?raw'
 import type { MainState, StoredOAuth, StoredProvider } from './state'
@@ -309,24 +309,7 @@ function loadTasks(tasks: Task[], workspaces: Workspace[]): Task[] {
       console.warn(`tasks: dropping ${task.id}, its workspace is gone`)
       return []
     }
-    // A task written before clock rules has no `at`, and runs on its interval as it always did.
-    return [
-      {
-        ...task,
-        at: task.at ?? null,
-        model: task.model ?? null,
-        ...(task.modelClass ? { modelClass: task.modelClass } : {}),
-        ...(task.effort ? { effort: task.effort } : {}),
-        running: false,
-        budgetPausedUntil:
-          typeof task.budgetPausedUntil === 'number' && Number.isFinite(task.budgetPausedUntil)
-            ? task.budgetPausedUntil
-            : null,
-        history: Array.isArray(task.history) ? task.history : [],
-        // One written before a task could be allowed a command has none, and its runs ask.
-        commands: Array.isArray(task.commands) ? task.commands.filter((c) => typeof c === 'string') : [],
-      },
-    ]
+    return [normalizeLoadedTask(task)]
   })
 }
 

@@ -33,7 +33,7 @@ import { LOOP_ID, loopName } from '../../shared/loops/loops'
 import { delta, type Delta } from '../../shared/tasks/delta'
 import { TASK_COMMANDS_MAX } from '../../shared/app/pro-mode'
 import type { TaskAskResult, TaskRequest } from '../agent/orchestrator'
-import { addNotice } from '../app/notices'
+import { addNotice, fileNotice } from '../app/notices'
 import { getState, subscribe, update } from '../state'
 import { clearTaskNote, forgetTaskData, markTaskRead, taskUnreadCounts, watch } from '../data/store'
 
@@ -281,12 +281,38 @@ export function updateTask(id: string, patch: TaskPatch, at = now(), workspaceId
   } else if (patch.every !== undefined && patch.at === undefined) {
     if (patch.every === null || (existing.at && !existing.at.until)) normalized.at = null
   }
-  // The room is what checkTaskInput settles: one taken away (null) is none.
-  const { roomId, ...merged } = { ...existing, ...normalized }
+  // The target room is what checkTaskInput settles: one taken away (null) is none.
+  const rawTarget =
+    normalized.targetRoomId !== undefined
+      ? normalized.targetRoomId
+      : normalized.roomId !== undefined
+        ? normalized.roomId
+        : (existing.targetRoomId ?? existing.roomId)
+  const {
+    roomId: _oldRoom,
+    targetRoomId: _oldTarget,
+    observe: _oldObserve,
+    kind: _oldKind,
+    ...merged
+  } = {
+    ...existing,
+    ...normalized,
+  }
+  const mergedKind =
+    normalized.kind !== undefined
+      ? normalized.kind
+      : normalized.speak !== undefined || normalized.call !== undefined
+        ? undefined
+        : existing.kind
+  const mergedObserve = normalized.observe !== undefined ? normalized.observe : existing.observe
   const checked = checkTaskInput(
     {
       workspaceId: merged.workspaceId,
-      roomId,
+      ...(mergedKind ? { kind: mergedKind } : {}),
+      ...(mergedObserve !== undefined ? { observe: mergedObserve } : {}),
+      targetRoomId: rawTarget,
+      watchSql: merged.watchSql,
+      cooldownMs: merged.cooldownMs,
       instructions: merged.instructions,
       executeAt: merged.executeAt,
       every: merged.every,
@@ -585,6 +611,11 @@ async function execute(task: Task, options?: { manual?: boolean }): Promise<void
   const sink = routeTaskOutput(
     taskLabel(current),
     {
+      kind: current.kind,
+      speak: current.speak,
+      observe: current.observe,
+      watchSql: current.watchSql,
+      targetRoomId: current.targetRoomId,
       roomId: current.roomId,
       call: current.call,
       every: current.every,
@@ -597,18 +628,13 @@ async function execute(task: Task, options?: { manual?: boolean }): Promise<void
     await checkPostRunBudget()
     return
   }
-  // A room's task says what it found in that room alone: Central's chat and its notices stay out of it.
-  if (sink.kind === 'room') {
-    await run.intoChat(current.workspaceId, current.id, result.trim(), sink.roomId).catch(() => false)
-    await checkPostRunBudget()
-    return
+  // Scheduled tasks never inject into CENTRAL_CHAT or hijack Composer's 1-line command bar:
+  // alerts go to Inbox + desktop notifications via fileNotice, and a target-room task also logs
+  // its reply to that room's visible chat log without growing its model thread.
+  if (sink.roomLog && ok) {
+    await run.intoChat(current.workspaceId, current.id, result.trim(), sink.roomLog).catch(() => false)
   }
-  // A run that went well and speaks is the assistant's reply, which joins the conversation, where
-  // the chat shows it and a follow-up can refer to it. A failure is the app's to say, so it stays a
-  // notice alone. The notice goes either way: the inbox keeps it, and the system shows it while the
-  // window is away.
-  const inChat = ok && (await run.intoChat(current.workspaceId, current.id, result.trim()).catch(() => false))
-  addNotice('tasks', sink.notice, inChat ? current.workspaceId : undefined)
+  fileNotice('tasks', sink.notice)
   await checkPostRunBudget()
 }
 

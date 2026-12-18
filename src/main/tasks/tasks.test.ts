@@ -34,6 +34,7 @@ let fakeState: FakeMainState = {
 }
 const stateListeners = new Set<(after: FakeMainState, before: FakeMainState) => void>()
 const fakeNotices: { plugin: string; text: string; chat?: string }[] = []
+const fakeFiledNotices: { plugin: string; text: string }[] = []
 const fakeWatches = new Map<string, string>()
 
 function harnessUpdate(fn: (s: FakeMainState) => FakeMainState): void {
@@ -55,6 +56,9 @@ function harnessUpdate(fn: (s: FakeMainState) => FakeMainState): void {
     fakeNotices.push({ plugin, text, ...(chat ? { chat } : {}) })
     return `n-${fakeNotices.length}`
   },
+  fileNotice: (plugin: string, text: string) => {
+    fakeFiledNotices.push({ plugin, text })
+  },
   watch: async ({ task, text }: { task: string; at: number; text: string }) => {
     const previous = fakeWatches.get(task) ?? null
     fakeWatches.set(task, text)
@@ -74,7 +78,7 @@ function installHooks(): void {
     `const h = globalThis.__tasksTestHarness; export const getState = h.getState; export const update = h.update; export const subscribe = h.subscribe;`,
   )}`
   const noticesStub = `data:text/javascript,${encodeURIComponent(
-    `const h = globalThis.__tasksTestHarness; export const addNotice = h.addNotice;`,
+    `const h = globalThis.__tasksTestHarness; export const addNotice = h.addNotice; export const fileNotice = h.fileNotice;`,
   )}`
   const storeStub = `data:text/javascript,${encodeURIComponent(
     `const h = globalThis.__tasksTestHarness; export const watch = h.watch; export const clearTaskNote = h.clearTaskNote; export const forgetTaskData = h.forgetTaskData; export const markTaskRead = h.markTaskRead; export const taskUnreadCounts = h.taskUnreadCounts;`,
