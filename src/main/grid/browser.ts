@@ -66,6 +66,7 @@ import {
   type LoginProbeSample,
 } from '../../shared/grid/local-browser-api'
 import type { LocalBrowserActionResponse } from './local-browser-server'
+import { navigateLocalBrowserView, type LocalBrowserNavHandlers, type LocalBrowserNavTarget } from './local-browser-nav'
 import { PANEL_TEXT_MAX, panelOf, stepZoom, tileZoom } from '../../shared/grid/grid'
 import { replicaAt } from '../collab/collab'
 import { getGrids } from './grid'
@@ -1690,6 +1691,13 @@ function createLocalBrowserTab(
     },
   }
   const view = factory ? factory(tabEvents) : createNativeView(tabEvents, undefined, initialUrl)
+  const raw = nativeViews.get(view)
+  if (raw && !raw.webContents.isDestroyed()) {
+    // Prevent dirty-form beforeunload prompts on the hidden automation window from blocking scripted navigation.
+    raw.webContents.on('will-prevent-unload', (event) => {
+      event.preventDefault()
+    })
+  }
   return { id, view }
 }
 
@@ -1774,9 +1782,23 @@ async function snapshotLocalWindow(
   ctrl: LocalBrowserController,
   action: string,
   detail: string,
+  options?: { timeoutMs?: number; signal?: AbortSignal },
 ): Promise<LocalBrowserActionResponse> {
   const tab = activeLocalTab(ctrl)
-  const rawText = (await tab.view.readPageText()) || ''
+  const readTimeoutMs = Math.max(500, options?.timeoutMs ?? 5_000)
+  let rawText = ''
+  if (options?.signal) {
+    try {
+      rawText =
+        (await withDeadline(tab.view.readPageText(), Date.now() + readTimeoutMs, options.signal, 'Read page text')) ||
+        ''
+    } catch (err) {
+      if (options.signal.aborted) throw err
+      rawText = ''
+    }
+  } else {
+    rawText = (await tab.view.readPageText()) || ''
+  }
   const { textPreview, controls } = extractBrowserTextSummary(rawText)
   return {
     ok: true,
@@ -1806,6 +1828,54 @@ function resolveGridPanelTarget(panelId: string, workspaceId?: string): { worksp
   return { workspaceId: match.workspaceId, panelId: match.panelId }
 }
 
+function navTargetForLocalTab(tab: LocalBrowserTab): LocalBrowserNavTarget {
+  const raw = nativeViews.get(tab.view)
+  const wc = raw?.webContents
+  return {
+    loadURL: (url) => tab.view.loadURL(url),
+    stop: () => {
+      if (wc && !wc.isDestroyed()) wc.stop()
+    },
+    getURL: () => tab.view.getURL(),
+    isLoadingMainFrame: () => (wc && !wc.isDestroyed() ? wc.isLoadingMainFrame() : tab.view.isLoading()),
+    isDestroyed: () => Boolean(!wc || wc.isDestroyed()),
+    subscribe: (handlers: LocalBrowserNavHandlers) => {
+      if (!wc || wc.isDestroyed()) return () => undefined
+      const onDidStartNavigation = (details: { url: string; isMainFrame: boolean; isSameDocument: boolean }): void => {
+        handlers.onDidStartNavigation(details.url, details.isMainFrame, details.isSameDocument)
+      }
+      const onDomReady = (): void => handlers.onDomReady()
+      const onDidFinishLoad = (): void => handlers.onDidFinishLoad()
+      const onDidStopLoading = (): void => handlers.onDidStopLoading()
+      const onDidFailLoad = (
+        _event: Electron.Event,
+        errorCode: number,
+        errorDescription: string,
+        validatedUrl: string,
+        isMainFrame: boolean,
+      ): void => {
+        handlers.onDidFailLoad(errorCode, errorDescription, validatedUrl, isMainFrame)
+      }
+      const onDestroyed = (): void => handlers.onDestroyed()
+      wc.on('did-start-navigation', onDidStartNavigation)
+      wc.on('dom-ready', onDomReady)
+      wc.on('did-finish-load', onDidFinishLoad)
+      wc.on('did-stop-loading', onDidStopLoading)
+      wc.on('did-fail-load', onDidFailLoad)
+      wc.once('destroyed', onDestroyed)
+      return () => {
+        if (wc.isDestroyed()) return
+        wc.off('did-start-navigation', onDidStartNavigation)
+        wc.off('dom-ready', onDomReady)
+        wc.off('did-finish-load', onDidFinishLoad)
+        wc.off('did-stop-loading', onDidStopLoading)
+        wc.off('did-fail-load', onDidFailLoad)
+        wc.off('destroyed', onDestroyed)
+      }
+    },
+  }
+}
+
 async function executeLocalBrowserScript(
   req: Extract<LocalBrowserActionRequest, { kind: 'script' }>,
   signal: AbortSignal,
@@ -1827,7 +1897,11 @@ async function executeLocalBrowserScript(
 
   if (req.url) {
     const tab = activeLocalTab(ctrl)
-    await withDeadline(tab.view.loadURL(req.url), deadline, signal, 'Script navigation')
+    await navigateLocalBrowserView(navTargetForLocalTab(tab), req.url, {
+      deadlineMs: deadline,
+      signal,
+      label: 'Script navigation',
+    })
     await waitForViewSettle(tab.view, Math.min(1_500, remainingMs()), signal)
   }
 
@@ -1845,7 +1919,11 @@ async function executeLocalBrowserScript(
 
     switch (step.op) {
       case 'navigate': {
-        await withDeadline(tab.view.loadURL(step.url), deadline, signal, 'Script navigate step')
+        await navigateLocalBrowserView(navTargetForLocalTab(tab), step.url, {
+          deadlineMs: deadline,
+          signal,
+          label: 'Script navigate step',
+        })
         await waitForViewSettle(tab.view, Math.min(step.waitMs ?? 1_000, remainingMs()), signal)
         break
       }
@@ -2002,7 +2080,10 @@ async function executeLocalBrowserScript(
     ...(cappedVars ? { vars: cappedVars } : {}),
   }
   if (req.returnPage) {
-    const snap = await snapshotLocalWindow(ctrl, 'script', detail)
+    const snap = await snapshotLocalWindow(ctrl, 'script', detail, {
+      timeoutMs: Math.min(5_000, Math.max(1_000, remainingMs())),
+      signal,
+    })
     return { ...snap, ...extra }
   }
   const finalTab = activeLocalTab(ctrl)
@@ -2044,7 +2125,11 @@ async function executeLocalBrowserWaitForLogin(
 
   if (req.url) {
     const tab = activeLocalTab(ctrl)
-    await withDeadline(tab.view.loadURL(req.url), deadline, signal, 'Sign-in navigation')
+    await navigateLocalBrowserView(navTargetForLocalTab(tab), req.url, {
+      deadlineMs: deadline,
+      signal,
+      label: 'Sign-in navigation',
+    })
     await waitForViewSettle(tab.view, Math.min(1_500, Math.max(0, deadline - Date.now())), signal)
   }
 
@@ -2289,7 +2374,7 @@ export async function executeLocalBrowserAction(
     const ctrl = ensureLocalBrowser()
     layoutLocalBrowser(ctrl)
     showAndFocusLocalBrowser(ctrl, req.focus)
-    return snapshotLocalWindow(ctrl, 'show', 'Brought Jaspers Browser window to the front.')
+    return snapshotLocalWindow(ctrl, 'show', 'Brought Jaspers Browser window to the front.', { signal })
   }
   if (req.kind === 'script') {
     return executeLocalBrowserScript(req, signal)
@@ -2380,7 +2465,7 @@ export async function executeLocalBrowserAction(
   if (req.kind === 'read') {
     const tab = activeLocalTab(ctrl)
     await waitForViewSettle(tab.view, req.waitMs, signal)
-    return snapshotLocalWindow(ctrl, 'read', 'Read active local browser tab.')
+    return snapshotLocalWindow(ctrl, 'read', 'Read active local browser tab.', { signal })
   }
 
   if (req.show === true) {
@@ -2402,7 +2487,11 @@ export async function executeLocalBrowserAction(
   switch (interaction.action) {
     case 'navigate': {
       const tab = activeLocalTab(ctrl)
-      await tab.view.loadURL(interaction.url)
+      await navigateLocalBrowserView(navTargetForLocalTab(tab), interaction.url, {
+        deadlineMs: Date.now() + 45_000,
+        signal,
+        label: 'Browser navigation',
+      })
       await waitForViewSettle(tab.view, Math.max(req.waitMs, 1_000), signal)
       detail = `Navigated to ${interaction.url}.`
       break
@@ -2433,7 +2522,11 @@ export async function executeLocalBrowserAction(
       ctrl.tabs.push(next)
       ctrl.activeTabId = next.id
       layoutLocalBrowser(ctrl)
-      await next.view.loadURL(interaction.url)
+      await navigateLocalBrowserView(navTargetForLocalTab(next), interaction.url, {
+        deadlineMs: Date.now() + 45_000,
+        signal,
+        label: 'New tab navigation',
+      })
       await waitForViewSettle(next.view, Math.max(req.waitMs, 1_000), signal)
       detail = `Opened tab ${next.id} at ${interaction.url}.`
       break
@@ -2475,5 +2568,5 @@ export async function executeLocalBrowserAction(
     }
   }
 
-  return snapshotLocalWindow(ctrl, interaction.action, detail)
+  return snapshotLocalWindow(ctrl, interaction.action, detail, { signal })
 }
