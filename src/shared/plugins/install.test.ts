@@ -12,6 +12,7 @@ import {
   latestReleasePage,
   parseSource,
   pickReleaseAsset,
+  readManifestTitle,
   readRecord,
   releaseTagOf,
   tagArchiveUrl,
@@ -123,17 +124,27 @@ test('a manifest names the plugin and its version', () => {
       name: 'watchlist',
       version: '1.2.0-beta.1',
       description: 'Tickers\nyou follow',
-      jaspers: { sdk: '0.1' },
+      jaspers: { sdk: '0.1', title: 'My\n  Watchlist ' },
     }),
     {
       id: 'watchlist',
+      title: 'My Watchlist',
       version: '1.2.0-beta.1',
       description: 'Tickers you follow',
       sdk: '0.1',
     },
   )
+  assert.equal(checkManifest({ name: 'w', version: '1.0.0' }).title, null)
   assert.equal(checkManifest({ name: 'w', version: '1.0.0' }).description, '')
   assert.equal(checkManifest({ name: 'w', version: '1.0.0', description: 'x'.repeat(300) }).description.length, 200)
+})
+
+test('readManifestTitle extracts a single-line jaspers.title capped at 60 characters', () => {
+  assert.equal(readManifestTitle({ jaspers: { title: '  Jaspers\tResearch  ' } }), 'Jaspers Research')
+  assert.equal(readManifestTitle({ jaspers: { title: 'a'.repeat(80) } })?.length, 60)
+  assert.equal(readManifestTitle({ jaspers: { title: '   ' } }), null)
+  assert.equal(readManifestTitle({ jaspers: { title: 42 } }), null)
+  assert.equal(readManifestTitle(null), null)
 })
 
 test('a manifest without a usable id or version is refused', () => {

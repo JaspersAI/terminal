@@ -1,3 +1,5 @@
+import { TEAM_CHAT_PLUGIN_ID, TEAM_CHAT_PLUGIN_TITLE } from '../../../shared/collab/team-chat.ts'
+import { BROWSER_PLUGIN_ID, BROWSER_PLUGIN_TITLE } from '../../../shared/grid/browser.ts'
 import { unsetRequiredSecret } from '../../../shared/plugins/plugins.ts'
 import type { ConnectionInfo, PluginInfo, SkillInfo } from '../../../shared/state'
 import { scheduleText, shortLocal, taskStatus, type Task, type TaskStatus } from '../../../shared/tasks/tasks.ts'
@@ -71,4 +73,21 @@ export function skillTitle(skill: SkillInfo): string {
 export function pluginUpdatesLine(autoUpdate: boolean, waitingCount: number): string {
   if (waitingCount > 0) return `${waitingCount} ${waitingCount === 1 ? 'update' : 'updates'} available`
   return autoUpdate ? 'Automatic' : 'Manual'
+}
+
+/** Display name for an installed or built-in plugin: its manifest title when present, else its id. */
+export function pluginTitle(plugin: Pick<PluginInfo, 'id' | 'title'>): string {
+  const title = plugin.title?.trim()
+  if (title) return title
+  if (plugin.id === BROWSER_PLUGIN_ID) return BROWSER_PLUGIN_TITLE
+  if (plugin.id === TEAM_CHAT_PLUGIN_ID) return TEAM_CHAT_PLUGIN_TITLE
+  return plugin.id
+}
+
+/** Installed plugins ordered by display title (case-insensitive), breaking ties by id. */
+export function sortPlugins(plugins: readonly PluginInfo[]): PluginInfo[] {
+  return [...plugins].sort((a, b) => {
+    const byTitle = pluginTitle(a).localeCompare(pluginTitle(b), undefined, { sensitivity: 'base' })
+    return byTitle !== 0 ? byTitle : a.id.localeCompare(b.id)
+  })
 }

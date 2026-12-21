@@ -96,6 +96,7 @@ export async function prepareInstall(raw: unknown, win: BrowserWindow | null): P
     return {
       token,
       id: manifest.id,
+      title: manifest.title,
       version: manifest.version,
       description: manifest.description,
       source: describeSource(source),

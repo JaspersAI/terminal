@@ -7,6 +7,7 @@ import { formatAsOf } from '../../../shared/tasks/tasks'
 import { dispatch, useAppState } from '../../lib/state'
 import { SharePanel } from '../collab/SharePanel'
 import { PluginMark } from '../settings/PluginMark'
+import { pluginTitle } from '../settings/summary'
 import { PAGE } from '../composer/request'
 import { sendToRoom } from './LoopBox'
 import { send } from './send'
@@ -360,23 +361,27 @@ export function LoopMenu({
           <p>No plugins</p>
         ) : (
           <ul>
-            {menu.plugins.map((plugin) => (
-              <li key={plugin.id} data-plugin={plugin.id} className="mb-1 last:mb-0">
-                <p className="flex items-center gap-1.5 truncate">
-                  <PluginMark id={plugin.id} title={plugin.id} plugin={plugins[plugin.id]} size="2xs" />
-                  <span className="truncate">
-                    {plugin.id}
-                    {plugin.installed ? '' : ' · not installed'}
-                  </span>
-                </p>
-                {plugin.connections.map((one) => (
-                  <p key={one.id} data-connection={one.id} className="truncate pl-2 text-muted-foreground">
-                    {one.id} · {one.status}
-                    {one.error ? ` · ${one.error}` : ''}
+            {menu.plugins.map((plugin) => {
+              const info = plugins[plugin.id]
+              const title = info ? pluginTitle(info) : plugin.id
+              return (
+                <li key={plugin.id} data-plugin={plugin.id} className="mb-1 last:mb-0">
+                  <p className="flex items-center gap-1.5 truncate">
+                    <PluginMark id={plugin.id} title={title} plugin={info} size="2xs" />
+                    <span className="truncate">
+                      {title}
+                      {plugin.installed ? '' : ' · not installed'}
+                    </span>
                   </p>
-                ))}
-              </li>
-            ))}
+                  {plugin.connections.map((one) => (
+                    <p key={one.id} data-connection={one.id} className="truncate pl-2 text-muted-foreground">
+                      {one.id} · {one.status}
+                      {one.error ? ` · ${one.error}` : ''}
+                    </p>
+                  ))}
+                </li>
+              )
+            })}
           </ul>
         )}
       </section>

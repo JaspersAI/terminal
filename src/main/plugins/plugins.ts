@@ -4,7 +4,7 @@ import { bundlePlugin, pluginCodeStamp } from './bundle'
 import { checkEnvelope, readBuildRecordFile } from './build-record'
 import fs from 'node:fs'
 import path from 'node:path'
-import { describeSource } from '../../shared/plugins/install'
+import { describeSource, readManifestTitle } from '../../shared/plugins/install'
 import {
   classifyPluginWatchPath,
   createPluginBuildQueue,
@@ -132,9 +132,15 @@ async function build(id: string, dir: string, fromWatch = false): Promise<void> 
       if (getState().plugins[id]?.status === 'ready' && samePluginBuild(previousBuilt, { dir, code, bundle, shell })) {
         lastBuilt.set(id, { dir, code, bundle, stamp, shell })
         const iconNow = inspectPluginIconSync(id, dir, cacheDir, evaluatePlugin(code, id))
+        const titleNow = readPluginTitle(dir)
         const prev = getState().plugins[id]
-        if (prev && ((prev.icon ?? null) !== iconNow.icon || (prev.iconKey ?? null) !== iconNow.iconKey)) {
-          setPluginInfo(id, { icon: iconNow.icon, iconKey: iconNow.iconKey })
+        if (
+          prev &&
+          ((prev.title ?? null) !== titleNow ||
+            (prev.icon ?? null) !== iconNow.icon ||
+            (prev.iconKey ?? null) !== iconNow.iconKey)
+        ) {
+          setPluginInfo(id, { title: titleNow, icon: iconNow.icon, iconKey: iconNow.iconKey })
         }
         queuePluginIconFetch(id, dir, cacheDir, iconNow)
         return
@@ -163,6 +169,7 @@ async function build(id: string, dir: string, fromWatch = false): Promise<void> 
         : 'none'
       setPluginInfo(id, {
         ...nextProvenance,
+        title: readPluginTitle(dir),
         dir,
         status: 'ready',
         version,
@@ -333,13 +340,15 @@ function remove(id: string): void {
 
 /** A build starts: the plugin is in the tree from here on, and keeps what it had until one lands. */
 function begin(id: string, dir: string): void {
+  const title = readPluginTitle(dir)
   update((state) => {
     const previous = state.plugins[id]
     const nextProvenance = provenance(dir, previous?.install?.available ?? null)
     const info: PluginInfo = previous
-      ? { ...previous, dir, ...nextProvenance, status: 'building' }
+      ? { ...previous, title, dir, ...nextProvenance, status: 'building' }
       : {
           id,
+          title,
           dir,
           ...nextProvenance,
           status: 'building',
@@ -406,4 +415,12 @@ function messages(err: unknown): string[] {
 
 function ignored(name: string): boolean {
   return name.startsWith('.') || name === 'node_modules'
+}
+
+function readPluginTitle(dir: string): string | null {
+  try {
+    return readManifestTitle(JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')))
+  } catch {
+    return null
+  }
 }

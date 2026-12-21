@@ -21,7 +21,7 @@ function staged(
   return {
     dir: '/stage',
     root: `/stage/files/${name}`,
-    manifest: { id: name, version: '0.2.5', description: '', sdk: null },
+    manifest: { id: name, title: null, version: '0.2.5', description: '', sdk: null },
     source: { kind: 'hub', handle: 'jaspers', name },
     sha256: 'ab',
     replaces: null,

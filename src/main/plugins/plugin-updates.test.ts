@@ -19,7 +19,7 @@ function stagedOf(
   return {
     dir: `/stage/${id}`,
     root: `/stage/${id}/files/${id}`,
-    manifest: { id, version, description: '', sdk: null },
+    manifest: { id, title: null, version, description: '', sdk: null },
     source: { kind: 'hub', handle, name: id },
     sha256: over.sha256 ?? `sha-${id}-${version}`,
     replaces: { origin: 'installed', version: '1.0.0' },

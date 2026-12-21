@@ -2,6 +2,7 @@ import { z, type ZodType } from 'zod'
 import {
   BROWSER_PLUGIN_DESCRIPTION,
   BROWSER_PLUGIN_ID,
+  BROWSER_PLUGIN_TITLE,
   BROWSER_VIEW,
   browserSummary,
   DEFAULT_BROWSER_URL,
@@ -538,6 +539,7 @@ const TEAM_CHAT: ViewDef = {
 
 const BUILT_IN_TEAM_CHAT_PLUGIN: PluginInfo = {
   id: TEAM_CHAT_PLUGIN_ID,
+  title: TEAM_CHAT_PLUGIN_TITLE,
   dir: 'built-in',
   status: 'ready',
   version: 1,
@@ -559,6 +561,7 @@ const BUILT_IN_TEAM_CHAT_PLUGIN: PluginInfo = {
 
 const BUILT_IN_BROWSER_PLUGIN: PluginInfo = {
   id: BROWSER_PLUGIN_ID,
+  title: BROWSER_PLUGIN_TITLE,
   dir: 'built-in',
   status: 'ready',
   version: 1,

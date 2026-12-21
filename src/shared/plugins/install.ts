@@ -33,6 +33,8 @@ export type Replaces = null | { origin: 'installed'; version: string }
 export interface PreparedInstall {
   token: string
   id: string
+  /** Human-readable display title from `package.json`'s `jaspers.title`, when set. */
+  title?: string | null
   version: string
   description: string
   source: string
@@ -46,6 +48,7 @@ export type PrepareResult = PreparedInstall | { upToDate: true; id: string; vers
 
 export interface Manifest {
   id: string
+  title: string | null
   version: string
   description: string
   sdk: string | null
@@ -65,6 +68,7 @@ const GITHUB_NAME = /^[A-Za-z0-9_.-]+$/
 const ARCHIVE_NAME = /\.(?:zip|tar\.gz|tgz)$/i
 const TAG = /^[A-Za-z0-9._-]+$/
 const DESCRIPTION_MAX = 200
+const TITLE_MAX = 60
 const PASTE = 'Paste an https link to a plugin archive or a GitHub repo.'
 
 export function parseSource(text: string): InstallSource {
@@ -187,10 +191,20 @@ export function checkManifest(raw: unknown): Manifest {
   const sdk = isRecord(jaspers) && typeof jaspers.sdk === 'string' ? jaspers.sdk.slice(0, 50) : null
   return {
     id: name,
+    title: readManifestTitle(raw),
     version,
     description: text.length > DESCRIPTION_MAX ? `${text.slice(0, DESCRIPTION_MAX - 1)}…` : text,
     sdk,
   }
+}
+
+/** Human-readable display title from `package.json`'s `jaspers.title`, collapsed to one line. */
+export function readManifestTitle(raw: unknown): string | null {
+  if (!isRecord(raw) || !isRecord(raw.jaspers)) return null
+  const title = raw.jaspers.title
+  if (typeof title !== 'string') return null
+  const text = title.replace(/\s+/g, ' ').trim()
+  return text ? text.slice(0, TITLE_MAX) : null
 }
 
 /**

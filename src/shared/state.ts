@@ -132,6 +132,8 @@ export interface SourceInfo {
  */
 export interface PluginInfo {
   id: string
+  /** Human-readable display title from `package.json`'s `jaspers.title` (or a built-in plugin's name), when set. */
+  title?: string | null
   /** The folder it was read from, so the user knows which one to edit. */
   dir: string
   status: 'building' | 'ready' | 'error'

@@ -1,6 +1,4 @@
 import { useId, useState, type FormEvent, type ReactElement, type ReactNode } from 'react'
-import { TEAM_CHAT_PLUGIN_ID, TEAM_CHAT_PLUGIN_TITLE } from '../../../shared/collab/team-chat'
-import { BROWSER_PLUGIN_ID, BROWSER_PLUGIN_TITLE } from '../../../shared/grid/browser'
 import type { ConnectionSummary } from '../../../shared/paths'
 import type { Action, ConnectionInfo, PluginInfo, SourceApproval } from '../../../shared/state'
 import { errorMessage } from '../../lib/errors'
@@ -12,7 +10,7 @@ import { PluginMark } from './PluginMark'
 import { useInstall, type Install } from './use-install'
 import { BUTTON, FIELD, PRIMARY, Row } from './Row'
 import { Entry, ListHeading, PlusIcon, Split } from './Split'
-import { pluginLine, pluginUpdatesLine, shownEntry } from './summary'
+import { pluginLine, pluginTitle, pluginUpdatesLine, shownEntry, sortPlugins } from './summary'
 
 type ShownConnection = ConnectionInfo | ConnectionSummary
 
@@ -48,7 +46,7 @@ export function PluginList({ plugins, connections, installs = false }: ListProps
   // Settings lists what the user published to Hub, which needs the sign-in to read.
   const hubItems = useAppState((s) => installs && s.jaspers.signedIn)
   const autoUpdate = useAppState((s) => s.pluginAutoUpdate)
-  const list = Object.values(plugins).sort((a, b) => a.id.localeCompare(b.id))
+  const list = sortPlugins(Object.values(plugins))
   const waiting = list.filter((plugin) => Boolean(plugin.install?.available))
   if (!installs && list.length === 0) {
     return (
@@ -113,7 +111,7 @@ export function PluginList({ plugins, connections, installs = false }: ListProps
               <ul>
                 {list.map((plugin) => {
                   const { version, status, alert } = pluginLine(plugin, connectionsOf(plugin))
-                  const title = pluginTitle(plugin.id)
+                  const title = pluginTitle(plugin)
                   return (
                     <Entry
                       key={plugin.id}
@@ -201,10 +199,6 @@ interface SectionProps {
  * plugin, and the bridge deliberately carries no such call. A value goes straight to main and never
  * comes back; all the section ever learns is that it is set.
  */
-function pluginTitle(id: string): string {
-  return id === BROWSER_PLUGIN_ID ? BROWSER_PLUGIN_TITLE : id === TEAM_CHAT_PLUGIN_ID ? TEAM_CHAT_PLUGIN_TITLE : id
-}
-
 function PluginSection({ plugin, connections, installer }: SectionProps): ReactElement {
   // Two lines, not one falling back to the other: a dispatch that failed stays until the next one
   // starts, and it must not stand in front of the build error its author is here to read.
@@ -212,7 +206,7 @@ function PluginSection({ plugin, connections, installer }: SectionProps): ReactE
   const sourceApprovals = useAppState((s) => s.sourceApprovals)
   const approvals = sourceApprovals.filter((a) => a.plugin === plugin.id)
   const builtIn = plugin.dir === 'built-in'
-  const title = pluginTitle(plugin.id)
+  const title = pluginTitle(plugin)
   return (
     <section aria-label={`Plugin ${plugin.id}`}>
       {/* Clear of the close cross in the corner. */}
@@ -220,6 +214,9 @@ function PluginSection({ plugin, connections, installer }: SectionProps): ReactE
         <PluginMark id={plugin.id} title={title} plugin={plugin} size="sm" />
         <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
           <h3 className="text-base font-semibold">{title}</h3>
+          {!builtIn && title !== plugin.id && (
+            <span className="font-mono text-xs text-muted-foreground">{plugin.id}</span>
+          )}
           <span className={`text-sm ${PLUGIN_COLOR[plugin.status]}`}>{PLUGIN_STATUS[plugin.status]}</span>
           {/* Builds, not the package's version, which the Installed row and the list show. */}
           <span className="text-sm text-muted-foreground">{builtIn ? 'built-in' : `build ${plugin.version}`}</span>
@@ -393,12 +390,13 @@ function Removal({
   const { busy } = installer
   const [confirming, setConfirming] = useState(false)
   const [removal, setRemoval] = useState<{ text: string; error: boolean } | null>(null)
+  const title = pluginTitle(plugin)
   // The plugin's own files live beside the plugins folder, under its id.
   const data = plugin.dir.replace(/[/\\]plugins[/\\][^/\\]+$/, (match) => `${match[0]}${plugin.id}`)
 
   function remove(): void {
     setConfirming(false)
-    setRemoval({ text: `Removing ${plugin.id}…`, error: false })
+    setRemoval({ text: `Removing ${title}…`, error: false })
     dispatch({ type: 'plugin.remove', id: plugin.id }).catch((err: unknown) =>
       setRemoval({ text: errorMessage(err), error: true }),
     )
@@ -409,7 +407,7 @@ function Removal({
       {confirming ? (
         <>
           <p className="text-sm">
-            Remove {plugin.id}? Its keys are deleted. Its files in {data} stay.
+            Remove {title}? Its keys are deleted. Its files in {data} stay.
           </p>
           <div className="flex justify-end gap-2">
             <button type="button" onClick={() => setConfirming(false)} className={BUTTON}>
@@ -693,7 +691,7 @@ function PluginUpdatesSection({ waiting, installer }: { waiting: PluginInfo[]; i
             {waiting.map((plugin) => {
               const install = plugin.install
               if (!install?.available) return null
-              const title = pluginTitle(plugin.id)
+              const title = pluginTitle(plugin)
               return (
                 <li key={plugin.id} className="border-b border-border py-2.5">
                   <div className="flex items-center gap-3">

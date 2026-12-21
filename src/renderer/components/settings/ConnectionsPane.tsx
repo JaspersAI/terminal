@@ -14,7 +14,7 @@ import { dispatch, useAppState } from '../../lib/state'
 import { BUTTON, FIELD, Row } from './Row'
 import { PluginMark } from './PluginMark'
 import { Entry, ListHeading, PinnedEntry, PlusIcon, Split } from './Split'
-import { shownEntry } from './summary'
+import { pluginTitle, shownEntry } from './summary'
 
 // Settings > Connections: the MCP servers the app can reach, and adding one without writing code.
 //
@@ -143,7 +143,7 @@ function ConnectionEntry({
       id={connection.id}
       selected={selected}
       onSelect={onSelect}
-      icon={<PluginMark id={pluginId} title={pluginId} plugin={plugin} size="xs" />}
+      icon={<PluginMark id={pluginId} title={plugin ? pluginTitle(plugin) : pluginId} plugin={plugin} size="xs" />}
       title={connection.id}
       line={
         <>
@@ -172,6 +172,8 @@ function ConnectionSection({ connection, form, secrets, onRemoved }: SectionProp
   const [failed, setFailed] = useState<string | null>(null)
   const [confirming, setConfirming] = useState(false)
   const plugin = pluginOf(connection.id)
+  const pluginInfo = useAppState((s) => s.plugins[plugin])
+  const pluginLabel = pluginInfo ? pluginTitle(pluginInfo) : plugin
 
   function act(action: Parameters<typeof dispatch>[0]): void {
     setFailed(null)
@@ -198,7 +200,7 @@ function ConnectionSection({ connection, form, secrets, onRemoved }: SectionProp
       {failed && <p className="mt-1 text-sm break-words text-destructive">{failed}</p>}
 
       <div className="mt-3 border-t border-border">
-        <Row label="Transport" hint={form ? 'Added here, in this pane' : `Declared by the ${plugin} plugin`}>
+        <Row label="Transport" hint={form ? 'Added here, in this pane' : `Declared by the ${pluginLabel} plugin`}>
           <span className="text-right font-mono text-xs break-all text-muted-foreground">
             {form
               ? form.transport === 'http'

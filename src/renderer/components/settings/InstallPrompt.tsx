@@ -25,7 +25,8 @@ interface PromptProps {
 export function InstallPrompt({ install, onInstall, onCancel }: PromptProps): ReactElement {
   const dialog = useRef<HTMLDivElement>(null)
   useEffect(() => dialog.current?.focus(), [])
-  const { id, version, description, source, sha256, replaces, hub } = install
+  const { id, title, version, description, source, sha256, replaces, hub } = install
+  const label = title?.trim() || id
   return (
     <div
       data-owns-escape
@@ -50,9 +51,9 @@ export function InstallPrompt({ install, onInstall, onCancel }: PromptProps): Re
         className="w-full max-w-lg border border-border bg-background p-6 shadow-2xl outline-none"
       >
         <div className="flex items-center gap-3">
-          <PluginMark id={id} title={id} size="sm" />
+          <PluginMark id={id} title={label} size="sm" />
           <h2 id="install-title" className="text-base font-semibold">
-            Install {id} {version}?
+            Install {label} {version}?
           </h2>
         </div>
         {description && <p className="mt-2 text-sm">{description}</p>}
@@ -81,7 +82,7 @@ export function InstallPrompt({ install, onInstall, onCancel }: PromptProps): Re
             <>
               <dt className="text-muted-foreground">Replaces</dt>
               <dd>
-                {id} {replaces.version} → {version}
+                {label} {replaces.version} → {version}
               </dd>
             </>
           )}

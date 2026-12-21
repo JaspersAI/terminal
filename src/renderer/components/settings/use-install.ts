@@ -51,13 +51,14 @@ export function useInstall(): Install {
 
   function install(): void {
     if (!prepared) return
-    const { token, id, version } = prepared
+    const { token, id, title, version } = prepared
+    const label = title?.trim() || id
     setPrepared(null)
     setBusy(true)
-    setLine({ text: `Installing ${id}…`, error: false })
+    setLine({ text: `Installing ${label}…`, error: false })
     window.app.plugins
       .confirm(token)
-      .then(() => setLine({ text: `Installed ${id} ${version}.`, error: false }))
+      .then(() => setLine({ text: `Installed ${label} ${version}.`, error: false }))
       .catch((err: unknown) => setLine({ text: errorMessage(err), error: true }))
       .finally(() => setBusy(false))
   }

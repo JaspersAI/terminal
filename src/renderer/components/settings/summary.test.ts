@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { skill } from '../../../shared/skills/skill-fixture.ts'
 import type { ConnectionInfo, PluginInfo } from '../../../shared/state.ts'
 import type { Task } from '../../../shared/tasks/tasks.ts'
-import { pluginLine, pluginUpdatesLine, shownEntry, skillTitle, taskLine } from './summary.ts'
+import { pluginLine, pluginTitle, pluginUpdatesLine, shownEntry, skillTitle, sortPlugins, taskLine } from './summary.ts'
 
 function plugin(over: Partial<PluginInfo> = {}): PluginInfo {
   return {
@@ -280,4 +280,25 @@ test('the plugin updates row shows waiting update counts before the auto-update 
   assert.equal(pluginUpdatesLine(false, 0), 'Manual')
   assert.equal(pluginUpdatesLine(true, 1), '1 update available')
   assert.equal(pluginUpdatesLine(false, 3), '3 updates available')
+})
+
+test('pluginTitle prefers manifest title, then built-in names, then raw plugin id', () => {
+  assert.equal(pluginTitle(plugin({ id: 'agents', title: 'Jaspers Research' })), 'Jaspers Research')
+  assert.equal(pluginTitle(plugin({ id: 'agents', title: '   ' })), 'agents')
+  assert.equal(pluginTitle(plugin({ id: 'browser', title: null })), 'Browser')
+  assert.equal(pluginTitle(plugin({ id: 'team-chat', title: undefined })), 'Team Chat')
+  assert.equal(pluginTitle(plugin({ id: 'fmp' })), 'fmp')
+})
+
+test('sortPlugins orders plugins by display title case-insensitively and breaks ties by id', () => {
+  const ordered = sortPlugins([
+    plugin({ id: 'agents', title: 'Jaspers Research' }),
+    plugin({ id: 'fmp', title: 'Financial Modeling Prep' }),
+    plugin({ id: 'screener-mcp', title: 'Jaspers Screener' }),
+    plugin({ id: 'alpha', title: null }),
+  ])
+  assert.deepEqual(
+    ordered.map((p) => p.id),
+    ['alpha', 'fmp', 'agents', 'screener-mcp'],
+  )
 })
