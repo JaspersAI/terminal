@@ -453,6 +453,22 @@ test('a round that reads again beside a new call is a new round like any other',
   assert.deepEqual(setAside(turns, { asked: 0, aside: 0 })!.sending, { asked: 0, aside: 6 })
 })
 
+test('setAside honors a tighter per-run wholeMax ceiling for scheduled task runs', () => {
+  const turns: Turn[] = [
+    asked('check rooms'),
+    calling('c1', 'read_room'),
+    answer('c1', big(40_000)),
+    calling('c2', 'read_room'),
+    answer('c2', big(30_000)),
+  ]
+  // Under default WHOLE_MAX (400,000), 70,000 chars stays whole; under a 60,000 task ceiling it sets c1 aside.
+  assert.equal(setAside(turns, { asked: 0, aside: 0 }), null)
+  const bounded = setAside(turns, { asked: 0, aside: 0 }, new Set(), 60_000)
+  assert.ok(bounded !== null)
+  assert.equal(bounded!.aside, 1)
+  assert.deepEqual(bounded!.sending, { asked: 0, aside: 4 })
+})
+
 test('a conversation too long for its model still gives up the round a read again was beside', () => {
   const turns: Turn[] = [
     asked('go'),

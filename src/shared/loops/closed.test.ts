@@ -855,3 +855,62 @@ test('resolveScheduledTaskRoom, resolveUpdatedTaskRoom, canAccessTask, and room 
     ['t2'],
   )
 })
+
+test('archiveTabTasks re-homes cross-tab and multi-room tasks instead of deleting them, and withoutRoomTasks prunes deleted rooms without widening scope', () => {
+  const baseTask = (over: Partial<Task>): Task => ({
+    id: 't1',
+    workspaceId: 't2',
+    kind: 'watch',
+    instructions: 'Monitor rooms',
+    call: null,
+    executeAt: 0,
+    every: 60_000,
+    at: null,
+    speak: 'changed',
+    model: null,
+    enabled: true,
+    createdAt: 1,
+    runs: 0,
+    lastRun: null,
+    nextAt: 60_000,
+    running: false,
+    commands: [],
+    history: [],
+    ...over,
+  })
+  const allRooms = baseTask({ id: 't-all', observe: { kind: 'all_rooms' } })
+  const multiRoom = baseTask({ id: 't-multi', observe: { kind: 'rooms', roomIds: ['f1', 'f2', 'f3'] } })
+  const singleRoomWatch = baseTask({ id: 't-one', observe: { kind: 'rooms', roomIds: ['f2'] } })
+  const tabOnly = baseTask({ id: 't-tab', kind: 'ask', speak: 'always', observe: { kind: 'none' } })
+
+  const archived = archiveTabTasks(
+    [allRooms, multiRoom, singleRoomWatch, tabOnly],
+    { seq: 0, list: [] },
+    {},
+    't2',
+    't1',
+    50,
+  )
+  assert.deepEqual(
+    archived.map((t) => [t.id, t.workspaceId]),
+    [
+      ['t-all', 't1'],
+      ['t-multi', 't1'],
+      ['t-one', 't1'],
+    ],
+  )
+
+  const shutF2 = {
+    loop: loop('f2', 'Rates'),
+    window: 1,
+    elements: [element(2, { loop: 'f2' })],
+    panels: [panel(2, frame)],
+  }
+  const afterDelete = withoutRoomTasks(archived, shutF2, 't1')
+  assert.deepEqual(
+    afterDelete.map((t) => t.id),
+    ['t-all', 't-multi'],
+  )
+  assert.deepEqual(afterDelete.find((t) => t.id === 't-multi')?.observe, { kind: 'rooms', roomIds: ['f1', 'f3'] })
+  assert.deepEqual(afterDelete.find((t) => t.id === 't-all')?.observe, { kind: 'all_rooms' })
+})

@@ -1,5 +1,5 @@
 import {
-  isWatch,
+  afterQuietRun,
   afterRun,
   checkTaskInput,
   clearExpiredBudgetPauses,
@@ -17,8 +17,12 @@ import {
   routeTaskOutput,
   shouldDeferTaskRun,
   STARTUP_GRACE_MS,
+  TASK_WATCH_COOLDOWN_MS,
+  taskKindOf,
+  taskTargetRoomOf,
   TASKS_MAX,
   TIMER_MAX_MS,
+  usesModelAlways,
   wakeGraceDelayMs,
   wakeGrids,
   WAKE_GRACE_MS,
@@ -28,14 +32,34 @@ import {
   type TaskPatch,
 } from '../../shared/tasks/tasks'
 import { BUDGET_NOTE, budgetCentralWarning, isBudgetExhaustedError, nextLocalDayStart } from '../../shared/agent/budget'
+import type { Citation } from '../../shared/agent/citations'
 import { CENTRAL_CHAT } from '../../shared/agent/history'
 import { LOOP_ID, loopName } from '../../shared/loops/loops'
 import { delta, type Delta } from '../../shared/tasks/delta'
+import type { TaskRunStatus } from '../../shared/tasks/runs'
+import {
+  diffSnapshots,
+  mergePostRunSnapshot,
+  parseSnapshot,
+  serializeSnapshot,
+  type ObservationSnapshot,
+  type RoomSnapshotInput,
+} from '../../shared/tasks/watch'
 import { TASK_COMMANDS_MAX } from '../../shared/app/pro-mode'
 import type { TaskAskResult, TaskRequest } from '../agent/orchestrator'
-import { addNotice } from '../app/notices'
+import { addNotice, fileNotice } from '../app/notices'
 import { getState, subscribe, update } from '../state'
-import { watch } from '../data/store'
+import {
+  clearTaskNote,
+  commitWatch,
+  forgetTaskData,
+  getTaskMemory,
+  markTaskRead,
+  readWatch,
+  recordTaskRun,
+  saveTaskMemory,
+  taskUnreadCounts,
+} from '../data/store'
 
 // Tasks in main: the mutations every door goes through, the renderer's actions and the
 // orchestrator's tools alike, and the scheduler that runs them. A task belongs to a workspace: the
@@ -58,10 +82,20 @@ export interface SchedulerDeps {
   runCall(call: TaskCall, workspaceId: string): Promise<string>
   /** The task's instructions as a request: to its room's agent when it has one, else the orchestrator. Resolves with its reply. */
   runAsk(task: TaskRequest): Promise<TaskAskResult>
-  /** A reply, into the room's conversation when `roomId` is given, else the workspace's. Resolves whether it went in. */
-  intoChat(workspaceId: string, task: string, reply: string, roomId?: string | null): Promise<boolean>
-  /** Posts a single scheduler-level warning into Central's conversation and thread. Resolves whether it went in. */
+  /** Logs a speaking task's reply strictly to its target room's visible exchange log (never CENTRAL_CHAT). */
+  intoChat(
+    workspaceId: string,
+    task: string,
+    reply: string,
+    roomId?: string | null,
+    citations?: Citation[],
+  ): Promise<boolean>
+  /** Posts a single scheduler-level daily-budget warning into Central's conversation and thread. */
   intoCentral?: (workspaceId: string, note: string, reply: string) => Promise<boolean>
+  /** Collects a deterministic, zero-token snapshot across a watch task's observed rooms and optional watchSql. */
+  snapshotObservation?: (task: Task) => Promise<{ snapshot: ObservationSnapshot; roomIds: string[] }>
+  /** Collects a single room's post-run snapshot so target-room self-writes are absorbed without swallowing other rooms' changes. */
+  snapshotRoom?: (roomId: string) => Promise<RoomSnapshotInput | null>
   /** Whether today's autonomous background token budget is exhausted, and when the next local day begins. */
   budgetBlock?: (at: number) => Promise<BudgetBlock | null>
   /** Called when a timer fires late enough past its deadline that the machine woke before resume arrived. */
@@ -203,6 +237,7 @@ export function startTasks(next: SchedulerDeps): void {
     if (started && after.tasks !== before.tasks) arm()
   })
   startAfterGrace(STARTUP_GRACE_MS)
+  syncTaskUnread()
 }
 
 /** While the machine sleeps: disarm until wake, so an overdue timer does not fire before the network is back. */
@@ -280,12 +315,38 @@ export function updateTask(id: string, patch: TaskPatch, at = now(), workspaceId
   } else if (patch.every !== undefined && patch.at === undefined) {
     if (patch.every === null || (existing.at && !existing.at.until)) normalized.at = null
   }
-  // The room is what checkTaskInput settles: one taken away (null) is none.
-  const { roomId, ...merged } = { ...existing, ...normalized }
+  // The target room is what checkTaskInput settles: one taken away (null) is none.
+  const rawTarget =
+    normalized.targetRoomId !== undefined
+      ? normalized.targetRoomId
+      : normalized.roomId !== undefined
+        ? normalized.roomId
+        : (existing.targetRoomId ?? existing.roomId)
+  const {
+    roomId: _oldRoom,
+    targetRoomId: _oldTarget,
+    observe: _oldObserve,
+    kind: _oldKind,
+    ...merged
+  } = {
+    ...existing,
+    ...normalized,
+  }
+  const mergedKind =
+    normalized.kind !== undefined
+      ? normalized.kind
+      : normalized.speak !== undefined || normalized.call !== undefined
+        ? undefined
+        : existing.kind
+  const mergedObserve = normalized.observe !== undefined ? normalized.observe : existing.observe
   const checked = checkTaskInput(
     {
       workspaceId: merged.workspaceId,
-      roomId,
+      ...(mergedKind ? { kind: mergedKind } : {}),
+      ...(mergedObserve !== undefined ? { observe: mergedObserve } : {}),
+      targetRoomId: rawTarget,
+      watchSql: merged.watchSql,
+      cooldownMs: merged.cooldownMs,
       instructions: merged.instructions,
       executeAt: merged.executeAt,
       every: merged.every,
@@ -336,9 +397,37 @@ export function setTaskEnabled(id: string, enabled: boolean, at = now()): Task {
   return task
 }
 
+/** Syncs unread task run counts from SQLite into the state tree. */
+export function setTaskUnread(counts: Record<string, number>): void {
+  update((state) => ({ ...state, taskUnread: counts }))
+}
+
+/** Reads initial unread task counts from SQLite at startup. */
+export function syncTaskUnread(): void {
+  void taskUnreadCounts().then(setTaskUnread)
+}
+
+/** Marks all runs of `id` up to now as read and updates the pushed unread counts. */
+export async function markTaskRunsRead(id: string): Promise<void> {
+  getTask(id)
+  const counts = await markTaskRead(id, now())
+  if (counts !== null) setTaskUnread(counts)
+}
+
+/** Clears a task's persisted working-memory note in SQLite. */
+export async function clearTaskMemoryNote(id: string): Promise<void> {
+  getTask(id)
+  await clearTaskNote(id, now())
+}
+
 export function cancelTask(id: string, workspaceId?: string): void {
   getTask(id, workspaceId)
-  update((state) => ({ ...state, tasks: state.tasks.filter((t) => t.id !== id) }))
+  update((state) => {
+    const nextUnread = { ...state.taskUnread }
+    delete nextUnread[id]
+    return { ...state, tasks: state.tasks.filter((t) => t.id !== id), taskUnread: nextUnread }
+  })
+  void forgetTaskData(id)
 }
 
 /** Runs a task at once, whatever its time and whether it is paused. Refused while a run of it is in flight. */
@@ -439,85 +528,185 @@ async function execute(task: Task, options?: { manual?: boolean }): Promise<void
   replace({ ...current, running: true })
   const seqAtStart = sleepWakeSeq
   const at = now()
-  if (!manual && current.call === null && run.budgetBlock) {
+  const kind = taskKindOf(current)
+  const targetRoomId = taskTargetRoomOf(current)
+
+  if (!manual && usesModelAlways(current) && run.budgetBlock) {
     const blocked = await run.budgetBlock(at)
     if (blocked) {
       await holdForDailyBudget(current.id, blocked)
       return
     }
   }
+
+  const memory = kind === 'call' ? null : await getTaskMemory(current.id)
   let ok = true
   let result = ''
-  let inRoom = false
+  let modelInvoked = false
+  const askMeta: { value: TaskAskResult | null } = { value: null }
+  let found: Delta | null = null
+  let observedRooms: string[] = []
+  let pendingCallBaseline: string | null = null
+  let pendingObsBaseline: ObservationSnapshot | null = null
+
   const ask = async (instructions: string): Promise<string> => {
+    modelInvoked = true
     const answer = await run.runAsk({
       id: current.id,
       instructions,
       workspaceId: current.workspaceId,
-      roomId: current.roomId,
+      targetRoomId,
+      roomId: targetRoomId,
+      observe: current.observe,
+      priorNote: memory?.note || undefined,
       model: current.model,
       modelClass: current.modelClass,
       effort: current.effort,
       commands: current.commands,
       ...(manual ? { manual: true } : {}),
     })
-    inRoom = answer.inRoom
+    askMeta.value = answer
+    if (answer.observedRooms) observedRooms = answer.observedRooms
     return answer.text
   }
-  try {
-    result = current.call ? await run.runCall(current.call, current.workspaceId) : await ask(current.instructions)
-  } catch (err) {
-    ok = false
-    result = err instanceof Error ? err.message : String(err)
+
+  const finishQuiet = async (status: 'unchanged' | 'skipped', labelText: string): Promise<void> => {
+    const ms = now() - at
+    console.log(`[tasks] ${current.id} ${status} (${ms} ms)`)
+    const still = getState().tasks.find((t) => t.id === current.id)
+    if (still) replace(afterQuietRun(still, { at, result: labelText, ms }))
+    await recordTaskRun({
+      taskId: current.id,
+      at,
+      ms,
+      ok: true,
+      status,
+      changed: false,
+      observedRooms,
+      result: labelText,
+      inputTokens: 0,
+      outputTokens: 0,
+    })
   }
-  // A watch compares what the call answered with what it answered last time. A run that found
-  // nothing finishes here: no model is woken, no notice is shown, and the whole cost of a quiet
-  // interval is the call itself.
-  let found: Delta | null = null
-  let previousWatchText: string | null = null
-  if (ok && isWatch(current)) {
-    if (!manual && (sleepWakeSeq !== seqAtStart || !started || holdOffMs() > 0)) {
+
+  if (kind === 'call') {
+    try {
+      result = await run.runCall(current.call!, current.workspaceId)
+    } catch (err) {
       ok = false
-      result = 'Cannot refresh Jaspers sign-in while the computer is sleeping or waking.'
-    } else {
-      const compared = await compare(current.id, result, at)
-      found = compared.delta
-      previousWatchText = compared.previous
-      if (!found.changed) {
-        const ms = now() - at
-        console.log(`[tasks] ${current.id} watch: unchanged (${ms} ms)`)
-        const still = getState().tasks.find((t) => t.id === current.id)
-        if (still) replace(afterRun(still, { at, ok: true, result: 'unchanged', ms }))
-        return
-      }
-      if (!manual && run.budgetBlock) {
-        const blocked = await run.budgetBlock(now())
-        if (blocked) {
-          if (previousWatchText !== null) {
-            await watch({ task: current.id, at: Math.max(at, now()), text: previousWatchText })
-          }
-          await holdForDailyBudget(current.id, blocked)
+      result = err instanceof Error ? err.message : String(err)
+    }
+  } else if (kind === 'ask') {
+    try {
+      result = await ask(current.instructions)
+    } catch (err) {
+      ok = false
+      result = err instanceof Error ? err.message : String(err)
+    }
+  } else if (current.call !== null) {
+    // Tool-call watch: run the call, peek baseline without mutating, and commit ONLY after the run succeeds.
+    let rawCall = ''
+    try {
+      rawCall = await run.runCall(current.call, current.workspaceId)
+    } catch (err) {
+      ok = false
+      result = err instanceof Error ? err.message : String(err)
+    }
+    if (ok) {
+      if (!manual && (sleepWakeSeq !== seqAtStart || !started || holdOffMs() > 0)) {
+        ok = false
+        result = 'Cannot refresh Jaspers sign-in while the computer is sleeping or waking.'
+      } else {
+        const prev = await readWatch(current.id)
+        if (!prev && !manual) {
+          await commitWatch({ task: current.id, at, text: rawCall })
+          await finishQuiet('unchanged', 'unchanged')
           return
         }
+        found = prev ? delta(prev.text, rawCall) : { changed: true, added: [], removed: [], text: rawCall }
+        if (!found.changed && !manual) {
+          await finishQuiet('unchanged', 'unchanged')
+          return
+        }
+        if (!manual && run.budgetBlock) {
+          const blocked = await run.budgetBlock(now())
+          if (blocked) {
+            await holdForDailyBudget(current.id, blocked)
+            return
+          }
+        }
+        pendingCallBaseline = rawCall
+        console.log(`[tasks] ${current.id} watch: changed`)
+        try {
+          const diffBlock = found.changed
+            ? `\n\nWhat you are watching changed. This is the difference since last time:\n\n${found.text}`
+            : ''
+          result = await ask(`${current.instructions}${diffBlock}`)
+        } catch (err) {
+          ok = false
+          result = err instanceof Error ? err.message : String(err)
+        }
       }
-      console.log(`[tasks] ${current.id} watch: changed`)
-      // Something moved, so the instructions get their turn, with the change in front of them.
-      try {
-        result = await ask(
-          `${current.instructions}\n\nWhat you are watching changed. This is the difference since last time:\n\n${found.text}`,
-        )
-      } catch (err) {
+    }
+  } else {
+    // Deterministic zero-token room / SQL watch: snapshot rooms + optional watchSql, diff against last committed baseline.
+    let pre: { snapshot: ObservationSnapshot; roomIds: string[] } = { snapshot: { rooms: {} }, roomIds: [] }
+    try {
+      pre = run.snapshotObservation ? await run.snapshotObservation(current) : pre
+      observedRooms = pre.roomIds
+    } catch (err) {
+      ok = false
+      result = err instanceof Error ? err.message : String(err)
+    }
+    if (ok) {
+      if (!manual && (sleepWakeSeq !== seqAtStart || !started || holdOffMs() > 0)) {
         ok = false
-        result = err instanceof Error ? err.message : String(err)
+        result = 'Cannot refresh Jaspers sign-in while the computer is sleeping or waking.'
+      } else {
+        const prevRow = await readWatch(current.id)
+        const prevObs = parseSnapshot(prevRow?.text)
+        if (!prevObs && !manual) {
+          await commitWatch({ task: current.id, at, text: serializeSnapshot(pre.snapshot) })
+          await finishQuiet('unchanged', 'unchanged')
+          return
+        }
+        found = prevObs
+          ? diffSnapshots(prevObs, pre.snapshot)
+          : { changed: true, added: [], removed: [], text: 'Manual check requested.' }
+        if (!found.changed && !manual) {
+          await finishQuiet('unchanged', 'unchanged')
+          return
+        }
+        const cooldown = current.cooldownMs ?? TASK_WATCH_COOLDOWN_MS
+        if (!manual && memory?.lastModelAt != null && at - memory.lastModelAt < cooldown) {
+          // Leave baseline uncommitted so the change is picked up on the first tick after cooldown.
+          await finishQuiet('skipped', 'cooldown')
+          return
+        }
+        if (!manual && run.budgetBlock) {
+          const blocked = await run.budgetBlock(now())
+          if (blocked) {
+            await holdForDailyBudget(current.id, blocked)
+            return
+          }
+        }
+        pendingObsBaseline = pre.snapshot
+        console.log(`[tasks] ${current.id} room/sql watch: changed`)
+        try {
+          const diffBlock = found.changed
+            ? `\n\nObserved rooms or stored data changed since last check:\n\n${found.text}`
+            : ''
+          result = await ask(`${current.instructions}${diffBlock}`)
+        } catch (err) {
+          ok = false
+          result = err instanceof Error ? err.message : String(err)
+        }
       }
     }
   }
 
   const ms = now() - at
   if (!ok && !manual && isBudgetExhaustedError(result)) {
-    if (previousWatchText !== null) {
-      await watch({ task: current.id, at: Math.max(at, now()), text: previousWatchText })
-    }
     const atNow = now()
     await holdForDailyBudget(current.id, {
       message: result,
@@ -533,21 +722,66 @@ async function execute(task: Task, options?: { manual?: boolean }): Promise<void
       { started, wakeDelayMs: holdOffMs(), sleptDuringRun: sleepWakeSeq !== seqAtStart },
     )
   ) {
-    if (previousWatchText !== null) {
-      await watch({ task: current.id, at: Math.max(at, now()), text: previousWatchText })
-    }
     console.log(`[tasks] ${current.id} deferred during sleep/wake (${ms} ms)`)
     deferAfterSleepWake()
     const still = getState().tasks.find((t) => t.id === current.id)
     if (still && still.running) replace({ ...still, running: false })
     return
   }
-  console.log(`[tasks] ${current.id} run: ${ok ? 'ok' : `failed: ${result}`} (${ms} ms)`)
+
+  // Commit watch baselines ONLY after the run succeeded (never on failure, crash, budget hold, or sleep defer).
+  const completed = askMeta.value
+  if (ok && !completed?.skipped) {
+    if (pendingCallBaseline !== null) {
+      await commitWatch({ task: current.id, at: now(), text: pendingCallBaseline })
+    } else if (pendingObsBaseline !== null) {
+      const postTarget = targetRoomId && run.snapshotRoom ? await run.snapshotRoom(targetRoomId) : null
+      const toCommit = mergePostRunSnapshot(pendingObsBaseline, postTarget, targetRoomId)
+      await commitWatch({ task: current.id, at: now(), text: serializeSnapshot(toCommit) })
+    }
+  }
+
+  const status: TaskRunStatus = !ok ? 'failed' : completed?.skipped ? 'skipped' : completed?.hitLimit ? 'limit' : 'ok'
+
+  console.log(`[tasks] ${current.id} run: ${ok ? status : `failed: ${result}`} (${ms} ms)`)
   const before = getState().tasks.find((t) => t.id === current.id)
   if (!before) return
   replace(afterRun(before, { at, ok, result, ms }))
+
+  await recordTaskRun({
+    taskId: current.id,
+    at,
+    ms,
+    ok,
+    status,
+    changed: Boolean(found?.changed),
+    observedRooms,
+    result,
+    ...(completed?.citations?.length ? { citations: completed.citations } : {}),
+    ...(completed?.steps?.length ? { steps: completed.steps } : {}),
+    ...(!ok ? { error: result } : {}),
+    inputTokens: completed?.inputTokens ?? 0,
+    outputTokens: completed?.outputTokens ?? 0,
+  })
+
+  if (modelInvoked && ok && !completed?.skipped) {
+    const trimmed = result.trim()
+    const fallbackNote = trimmed
+      ? `Last reported (${new Date(at).toISOString().slice(0, 16)}Z): ${trimmed.slice(0, 500)}`
+      : undefined
+    const nextNote = completed?.updatedNote !== undefined ? completed.updatedNote : fallbackNote
+    await saveTaskMemory({
+      taskId: current.id,
+      updatedAt: now(),
+      lastModelAt: at,
+      ...(nextNote !== undefined ? { note: nextNote } : {}),
+    })
+  }
+
+  setTaskUnread(await taskUnreadCounts())
+
   const checkPostRunBudget = async (): Promise<void> => {
-    if (!ok || manual || !run.budgetBlock || (current.call !== null && !found?.changed)) return
+    if (!ok || manual || !run.budgetBlock || !modelInvoked) return
     const blocked = await run.budgetBlock(now())
     if (blocked && hasPendingBudgetTaskBefore(getState().tasks, blocked.resetAt)) {
       await holdForDailyBudget(undefined, blocked)
@@ -556,42 +790,33 @@ async function execute(task: Task, options?: { manual?: boolean }): Promise<void
   const sink = routeTaskOutput(
     taskLabel(current),
     {
+      kind: current.kind,
+      speak: current.speak,
+      observe: current.observe,
+      watchSql: current.watchSql,
+      targetRoomId: current.targetRoomId,
       roomId: current.roomId,
       call: current.call,
       every: current.every,
       lastRun: before.lastRun,
       history: before.history,
     },
-    { ok, result, changed: found?.changed ?? false, inRoom },
+    { ok, result, changed: Boolean(found?.changed || manual), inRoom: completed?.inRoom ?? false },
   )
   if (sink.kind === 'none') {
     await checkPostRunBudget()
     return
   }
-  // A room's task says what it found in that room alone: Central's chat and its notices stay out of it.
-  if (sink.kind === 'room') {
-    await run.intoChat(current.workspaceId, current.id, result.trim(), sink.roomId).catch(() => false)
-    await checkPostRunBudget()
-    return
+  // Scheduled tasks never inject into CENTRAL_CHAT or hijack Composer's 1-line command bar:
+  // alerts go to Inbox + desktop notifications via fileNotice, and a target-room task also logs
+  // its reply to that room's visible chat log without growing its model thread.
+  if (sink.roomLog && ok) {
+    await run
+      .intoChat(current.workspaceId, current.id, result.trim(), sink.roomLog, completed?.citations)
+      .catch(() => false)
   }
-  // A run that went well and speaks is the assistant's reply, which joins the conversation, where
-  // the chat shows it and a follow-up can refer to it. A failure is the app's to say, so it stays a
-  // notice alone. The notice goes either way: the inbox keeps it, and the system shows it while the
-  // window is away.
-  const inChat = ok && (await run.intoChat(current.workspaceId, current.id, result.trim()).catch(() => false))
-  addNotice('tasks', sink.notice, inChat ? current.workspaceId : undefined)
+  fileNotice('tasks', sink.notice)
   await checkPostRunBudget()
-}
-
-/**
- * What this watch sees now against what it saw last time. The comparison is in the store, where what
- * happened belongs, and the first run has nothing to compare with, so it is never a change: a watch
- * does not announce itself the moment it is made.
- */
-async function compare(task: string, result: string, at = now()): Promise<{ delta: Delta; previous: string | null }> {
-  const seen = await watch({ task, at, text: result })
-  if (!seen.previous) return { delta: { changed: false, added: [], removed: [], text: '' }, previous: null }
-  return { delta: delta(seen.previous.text, result), previous: seen.previous.text }
 }
 
 /** "t3", or "t3 on Research" when there is more than one workspace to tell apart. */

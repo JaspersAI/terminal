@@ -3,7 +3,17 @@ import { test } from 'node:test'
 import { skill } from '../../../shared/skills/skill-fixture.ts'
 import type { ConnectionInfo, PluginInfo } from '../../../shared/state.ts'
 import type { Task } from '../../../shared/tasks/tasks.ts'
-import { pluginLine, pluginUpdatesLine, shownEntry, skillTitle, taskLine } from './summary.ts'
+import {
+  filterTasks,
+  pluginLine,
+  pluginUpdatesLine,
+  shownEntry,
+  skillTitle,
+  taskAnswerText,
+  taskBadgeSummary,
+  taskLine,
+  taskScopeText,
+} from './summary.ts'
 
 function plugin(over: Partial<PluginInfo> = {}): PluginInfo {
   return {
@@ -280,4 +290,97 @@ test('the plugin updates row shows waiting update counts before the auto-update 
   assert.equal(pluginUpdatesLine(false, 0), 'Manual')
   assert.equal(pluginUpdatesLine(true, 1), '1 update available')
   assert.equal(pluginUpdatesLine(false, 3), '3 updates available')
+})
+
+test('taskAnswerText displays spoken watch LLM replies while hiding pure tool calls and unchanged ticks', () => {
+  const watchWithCall = task({
+    kind: 'watch',
+    speak: 'changed',
+    call: { tool: 'run_source', input: { source: 'sec/filings' } },
+    lastRun: { at: NOW, ok: true, result: 'NVDA filed a new 8-K.', ms: 500 },
+  })
+  assert.equal(taskAnswerText(watchWithCall), 'NVDA filed a new 8-K.')
+
+  const unchangedWatch = {
+    ...watchWithCall,
+    lastRun: { at: NOW, ok: true, result: 'unchanged', ms: 12 },
+  }
+  assert.equal(taskAnswerText(unchangedWatch), '')
+
+  // Even when lastRun was overwritten by a quiet tick, history or SQLite runs still supply Latest output.
+  assert.equal(
+    taskAnswerText({
+      ...unchangedWatch,
+      history: [{ at: NOW - 15_000, ok: true, result: 'NVDA filed a new 8-K.', ms: 500 }],
+    }),
+    'NVDA filed a new 8-K.',
+  )
+  assert.equal(
+    taskAnswerText(unchangedWatch, [
+      { ok: true, status: 'unchanged', result: 'unchanged' },
+      { ok: true, status: 'ok', result: 'Cross-tab finding from SQLite.' },
+    ]),
+    'Cross-tab finding from SQLite.',
+  )
+
+  const pureCall = task({
+    kind: 'call',
+    speak: 'always',
+    call: { tool: 'refresh_element', input: { elementId: 'e1' } },
+    lastRun: { at: NOW, ok: true, result: 'Refreshed e1.', ms: 50 },
+  })
+  assert.equal(taskAnswerText(pureCall), '')
+})
+
+test('taskBadgeSummary, taskScopeText, and filterTasks summarize and filter cross-tab tasks accurately', () => {
+  const t1 = task({
+    id: 't1',
+    kind: 'watch',
+    speak: 'changed',
+    call: null,
+    observe: { kind: 'all_rooms' },
+    running: true,
+    instructions: 'Watch all rooms for earnings surprises',
+  })
+  const t2 = task({
+    id: 't2',
+    kind: 'ask',
+    call: null,
+    observe: { kind: 'rooms', roomIds: ['f1', 'f3'] },
+    lastRun: { at: NOW, ok: false, result: 'timeout', ms: 100 },
+    instructions: 'Compare Rates and Energy',
+  })
+  const t3 = task({
+    id: 't3',
+    kind: 'call',
+    enabled: false,
+    nextAt: null,
+    instructions: 'Paused refresh',
+  })
+
+  assert.deepEqual(taskBadgeSummary([t1, t2, t3], { t1: 2, t2: 1 }), {
+    total: 3,
+    active: 2,
+    running: 1,
+    unread: 3,
+    failed: 1,
+  })
+  assert.equal(taskScopeText(t1), 'All rooms')
+  assert.equal(taskScopeText(t2), 'room_1, room_3')
+  assert.deepEqual(
+    filterTasks([t1, t2, t3], 'active', '', { t1: 2, t2: 1 }).map((t) => t.id),
+    ['t1', 't2'],
+  )
+  assert.deepEqual(
+    filterTasks([t1, t2, t3], 'unread', '', { t1: 2 }).map((t) => t.id),
+    ['t1'],
+  )
+  assert.deepEqual(
+    filterTasks([t1, t2, t3], 'failed', '').map((t) => t.id),
+    ['t2'],
+  )
+  assert.deepEqual(
+    filterTasks([t1, t2, t3], 'all', 'room_3').map((t) => t.id),
+    ['t2'],
+  )
 })

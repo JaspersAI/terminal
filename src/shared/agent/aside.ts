@@ -98,10 +98,11 @@ export function setAside(
   turns: Turn[],
   sending: Sending,
   kept: ReadonlySet<string> = new Set(),
+  wholeMax: number = WHOLE_MAX,
 ): { turns: Turn[]; sending: Sending; aside: number; saved: number } | null {
   const calls = callsIn(turns)
   const whole = long(turns, sending.aside, turns.length, calls, kept)
-  if (whole.reduce((total, result) => total + result.output.length, 0) <= WHOLE_MAX) return null
+  if (whole.reduce((total, result) => total + result.output.length, 0) <= wholeMax) return null
   return butNewest(turns, sending, calls, kept, keptWhole(turns, calls))
 }
 

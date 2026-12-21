@@ -1194,6 +1194,7 @@ export const LOOP_EXCLUDED_TOOLS: readonly string[] = [
   'open_settings',
   'read_room',
   'search_rooms',
+  'read_task_runs',
 ]
 
 /**
@@ -1234,6 +1235,7 @@ export const ORCHESTRATOR_TOOLS: readonly string[] = [
   'schedule_task',
   'update_task',
   'cancel_task',
+  'read_task_runs',
   'write_skill',
   'change_setting',
   'open_settings',

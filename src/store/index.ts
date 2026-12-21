@@ -2,6 +2,7 @@ import { openStore, type Observation, type Store, type UsageRecord } from './db.
 import { createRpc } from '../shared/rpc.ts'
 import type { Exchange } from '../shared/agent/transcript.ts'
 import type { QueryRequest, RunRecord } from '../shared/data/store.ts'
+import type { NewTaskRun, TaskMemoryState, TaskRunQuery } from '../shared/tasks/runs.ts'
 
 // The store's process. It is the wire and nothing else: main says where the file is, and every
 // request goes straight to `db.ts`. Synchronous work lives here rather than in main because main is
@@ -69,6 +70,31 @@ rpc.handle('notifications', (params) => open().notifications((params as { limit:
 rpc.handle('markRead', (params) => open().markRead((params as { ids: number[] }).ids))
 rpc.handle('unread', () => open().unread())
 rpc.handle('watch', (params) => open().watch(params as Observation))
+rpc.handle('watch.read', (params) => open().readWatch((params as { task: string }).task))
+rpc.handle('watch.commit', (params) => {
+  open().commitWatch(params as Observation)
+  return null
+})
+rpc.handle('taskRun.record', (params) => open().recordTaskRun(params as NewTaskRun))
+rpc.handle('taskRun.read', (params) => open().taskRuns(params as TaskRunQuery | undefined))
+rpc.handle('taskState.get', (params) => open().getTaskState((params as { taskId: string }).taskId))
+rpc.handle('taskState.save', (params) =>
+  open().saveTaskState(params as Partial<Omit<TaskMemoryState, 'taskId'>> & { taskId: string; updatedAt: number }),
+)
+rpc.handle('taskState.clearNote', (params) => {
+  const { taskId, updatedAt } = params as { taskId: string; updatedAt: number }
+  return open().clearTaskNote(taskId, updatedAt)
+})
+rpc.handle('taskState.markRead', (params) => {
+  const { taskId, readAt } = params as { taskId: string; readAt: number }
+  return open().markTaskRead(taskId, readAt)
+})
+rpc.handle('taskState.unread', () => open().taskUnreadCounts())
+rpc.handle('task.forget', (params) => {
+  open().forgetTask((params as { taskId: string }).taskId)
+  return null
+})
+rpc.handle('exchange.latestNonTask', (params) => open().latestNonTaskExchangeId((params as { chat: string }).chat))
 rpc.handle('usage.record', (params) => {
   open().recordUsage(params as UsageRecord)
   return null

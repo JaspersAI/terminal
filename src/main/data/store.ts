@@ -5,6 +5,7 @@ import { createRpc, type Rpc } from '../../shared/rpc'
 import type { QueryRequest, QueryResult, RunRecord, StoreStats } from '../../shared/data/store'
 import { dayOf, type Spent } from '../../shared/agent/budget'
 import type { Exchange } from '../../shared/agent/transcript'
+import type { NewTaskRun, StoredTaskRun, TaskMemoryState, TaskRunQuery } from '../../shared/tasks/runs'
 import { createStoreQueue, type StoreQueue } from './store-queue'
 
 // Main's side of the store. It forks the process, holds the one connection to it, and answers the
@@ -175,6 +176,165 @@ export async function watch(seen: {
     console.warn(`[store] watch ${seen.task}: ${message(error)}`)
     // No previous reads as "nothing changed", which keeps a broken store quiet rather than noisy.
     return { previous: null }
+  }
+}
+
+/** Reads the latest committed watch baseline without writing a new observation. */
+export async function readWatch(task: string): Promise<{ task: string; at: number; text: string } | null> {
+  try {
+    const current = running()
+    const sig = timeout(RECORD_TIMEOUT_MS)
+    return (await current.queue.foreground(() => current.rpc.request('watch.read', { task }, sig), sig)) as {
+      task: string
+      at: number
+      text: string
+    } | null
+  } catch (error) {
+    console.warn(`[store] readWatch ${task}: ${message(error)}`)
+    return null
+  }
+}
+
+/** Commits a watch baseline after a run succeeds (or initializes on first check). */
+export async function commitWatch(seen: { task: string; at: number; text: string }): Promise<void> {
+  try {
+    const current = running()
+    const sig = timeout(RECORD_TIMEOUT_MS)
+    await current.queue.foreground(() => current.rpc.request('watch.commit', seen, sig), sig)
+  } catch (error) {
+    console.warn(`[store] commitWatch ${seen.task}: ${message(error)}`)
+  }
+}
+
+/** Persists a full scheduled-task run record in SQLite. Best effort when the store is down. */
+export async function recordTaskRun(run: NewTaskRun): Promise<number | null> {
+  try {
+    const current = running()
+    const sig = timeout(RECORD_TIMEOUT_MS)
+    const id = await current.queue.foreground(() => current.rpc.request('taskRun.record', run, sig), sig)
+    return typeof id === 'number' ? id : null
+  } catch (error) {
+    console.warn(`[store] recordTaskRun ${run.taskId}: ${message(error)}`)
+    return null
+  }
+}
+
+/** Reads persisted scheduled-task runs newest first. */
+export async function readTaskRuns(query: TaskRunQuery = {}): Promise<StoredTaskRun[]> {
+  try {
+    const current = running()
+    const sig = timeout(RECORD_TIMEOUT_MS)
+    return (await current.queue.foreground(
+      () => current.rpc.request('taskRun.read', query, sig),
+      sig,
+    )) as StoredTaskRun[]
+  } catch (error) {
+    console.warn(`[store] readTaskRuns: ${message(error)}`)
+    return []
+  }
+}
+
+/** Reads a task's persisted working-memory state, or null when absent or store unavailable. */
+export async function getTaskMemory(taskId: string): Promise<TaskMemoryState | null> {
+  try {
+    const current = running()
+    const sig = timeout(RECORD_TIMEOUT_MS)
+    return (await current.queue.foreground(
+      () => current.rpc.request('taskState.get', { taskId }, sig),
+      sig,
+    )) as TaskMemoryState | null
+  } catch (error) {
+    console.warn(`[store] getTaskMemory ${taskId}: ${message(error)}`)
+    return null
+  }
+}
+
+/** Upserts a task's persisted working-memory state. */
+export async function saveTaskMemory(
+  patch: Partial<Omit<TaskMemoryState, 'taskId'>> & { taskId: string; updatedAt?: number },
+): Promise<TaskMemoryState | null> {
+  try {
+    const current = running()
+    const sig = timeout(RECORD_TIMEOUT_MS)
+    return (await current.queue.foreground(
+      () => current.rpc.request('taskState.save', { ...patch, updatedAt: patch.updatedAt ?? Date.now() }, sig),
+      sig,
+    )) as TaskMemoryState
+  } catch (error) {
+    console.warn(`[store] saveTaskMemory ${patch.taskId}: ${message(error)}`)
+    return null
+  }
+}
+
+/** Clears a task's working-memory note while preserving read and cooldown timestamps. */
+export async function clearTaskNote(taskId: string, updatedAt = Date.now()): Promise<TaskMemoryState | null> {
+  try {
+    const current = running()
+    const sig = timeout(RECORD_TIMEOUT_MS)
+    return (await current.queue.foreground(
+      () => current.rpc.request('taskState.clearNote', { taskId, updatedAt }, sig),
+      sig,
+    )) as TaskMemoryState
+  } catch (error) {
+    console.warn(`[store] clearTaskNote ${taskId}: ${message(error)}`)
+    return null
+  }
+}
+
+/** Marks runs of `taskId` up to `readAt` as read and returns updated unread counts per task. */
+export async function markTaskRead(taskId: string, readAt = Date.now()): Promise<Record<string, number> | null> {
+  try {
+    const current = running()
+    const sig = timeout(RECORD_TIMEOUT_MS)
+    return (await current.queue.foreground(
+      () => current.rpc.request('taskState.markRead', { taskId, readAt }, sig),
+      sig,
+    )) as Record<string, number>
+  } catch (error) {
+    console.warn(`[store] markTaskRead ${taskId}: ${message(error)}`)
+    return null
+  }
+}
+
+/** Reads current unread run counts keyed by task id. */
+export async function taskUnreadCounts(): Promise<Record<string, number>> {
+  try {
+    const current = running()
+    const sig = timeout(RECORD_TIMEOUT_MS)
+    return (await current.queue.foreground(
+      () => current.rpc.request('taskState.unread', undefined, sig),
+      sig,
+    )) as Record<string, number>
+  } catch {
+    return {}
+  }
+}
+
+/** Deletes all stored runs, working memory, and watch baselines for a cancelled task. */
+export function forgetTaskData(taskId: string): Promise<void> {
+  try {
+    const current = running()
+    const sig = timeout(RECORD_TIMEOUT_MS)
+    return current.queue
+      .foreground(() => current.rpc.request('task.forget', { taskId }, sig), sig)
+      .then(() => undefined)
+      .catch((error: unknown) => console.warn(`[store] forgetTask ${taskId}: ${message(error)}`))
+  } catch {
+    return Promise.resolve()
+  }
+}
+
+/** Returns the latest non-task-authored exchange id for a chat, or 0 when unavailable. */
+export async function latestNonTaskExchangeId(chat: string): Promise<number> {
+  try {
+    const current = running()
+    const sig = timeout(RECORD_TIMEOUT_MS)
+    return (await current.queue.foreground(
+      () => current.rpc.request('exchange.latestNonTask', { chat }, sig),
+      sig,
+    )) as number
+  } catch {
+    return 0
   }
 }
 
