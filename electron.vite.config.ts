@@ -30,7 +30,18 @@ export default defineConfig({
     },
   },
   // The key must exist or electron-vite skips building it.
-  preload: { plugins: [externalizeDepsPlugin()], ssr: serverConditions },
+  preload: {
+    plugins: [externalizeDepsPlugin()],
+    ssr: serverConditions,
+    build: {
+      rollupOptions: {
+        input: {
+          index: resolve('src/preload/index.ts'),
+          browser: resolve('src/preload/browser.ts'),
+        },
+      },
+    },
+  },
   renderer: {
     plugins: [react(), tailwindcss()],
     resolve: { conditions: [SOURCE, ...defaultClientConditions] },

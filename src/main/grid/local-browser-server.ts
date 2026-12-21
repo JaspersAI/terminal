@@ -49,6 +49,11 @@ export interface LocalBrowserActionResponse {
   timedOut?: boolean
   windowClosed?: boolean
   reason?: string
+  webAuthn?: {
+    phase: 'waiting' | 'unsupported'
+    relyingPartyId: string
+    kind: 'get' | 'create'
+  }
 }
 
 export interface LocalBrowserApiBackend {
