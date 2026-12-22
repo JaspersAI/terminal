@@ -1655,3 +1655,25 @@ test('orchestrator and room rules separate environment-only room setup from task
     )
   }
 })
+
+test('orchestrator and room rules triage live intraday movers away from screener-mcp/screener and replace misrouted rooms immediately on the grid', () => {
+  assert.match(ROUTER_RULES, /Triage stock screens vs\. live market movers before routing/i)
+  assert.match(
+    ROUTER_RULES,
+    /screener-mcp\/screener is strictly for fundamental, SEC-filing, and earnings-transcript screens/i,
+  )
+  assert.match(
+    ROUTER_RULES,
+    /best performers, top gainers, biggest losers.*never route them to screener-mcp\/screener/i,
+  )
+  assert.match(ROUTER_RULES, /yfinance\/markets.*all_gainers.*all_losers/i)
+  assert.match(
+    ROUTER_RULES,
+    /corrects a misrouted or broken room.*close_room.*immediately call create_room.*rather than only closing it/i,
+  )
+  for (const rules of [LOOP_RULES, loopRules(false)]) {
+    assert.match(rules, /screener-mcp\/screener for fundamental\/SEC screens.*never for live intraday movers/i)
+    assert.match(rules, /yfinance\/markets with list "all_gainers"\/"all_losers"/i)
+  }
+  assert.match(LOOP_PLACEMENT, /yfinance\/markets for live intraday market movers/i)
+})
