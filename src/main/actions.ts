@@ -992,6 +992,12 @@ export function archiveWorkspace(id: string): void {
   for (const room of initial.loops[id]?.list ?? []) {
     if (room.shareId && !room.replica) shareIds.add(room.shareId)
   }
+  const initialGrids = initial.grids[id] ?? {}
+  const initialLoops = stripShareIdsFromLoops(initial.loops[id] ?? NO_LOOPS)
+  const initialTasks = initial.tasks.filter((t) => t.workspaceId === id)
+  // Persist the archived tab's latest grids, rooms, and paused tasks to disk before mutating state
+  // so `update()` stays side-effect free and a failed disk write never removes an active tab.
+  writeArchivedWorkspace(id, initialGrids, initialLoops, initialTasks)
   for (const shareId of shareIds) void stopSharing(shareId).catch(() => undefined)
   void abortWorkspaceJobs(id, 'Tab archived.').catch(() => undefined)
   update((state) => {
@@ -1004,7 +1010,6 @@ export function archiveWorkspace(id: string): void {
     const tabTasks = state.tasks.filter((t) => t.workspaceId === id)
     const remainingTasks = tabTasks.length > 0 ? state.tasks.filter((t) => t.workspaceId !== id) : state.tasks
     const now = Date.now()
-    writeArchivedWorkspace(id, tabGrids, tabLoops, tabTasks)
     const summary = summarizeArchivedWorkspace(target, tabGrids, tabLoops, tabTasks, now)
     const workspaces = state.workspaces.filter((w) => w.id !== id)
     const nextCurrentId = nextCurrentAfterArchive(state.workspaces, id, state.currentWorkspaceId)

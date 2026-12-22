@@ -83,19 +83,19 @@ export function checkQuery(sql: string): string | null {
   return null
 }
 
-/** Whether the statement qualifies a table with `main.` or `temp.` outside strings and comments. */
+/** Whether the statement qualifies a table with `main.` or `temp.` (plain, quoted, backticked, or bracketed) outside string literals and comments. */
 function hasSchemaQualifier(sql: string): boolean {
   let plain = ''
-  let quote: string | null = null
+  let inSingle = false
   for (let i = 0; i < sql.length; i++) {
     const char = sql[i]!
-    if (quote) {
-      if (char === quote && sql[i + 1] === quote) i++
-      else if (char === quote) quote = null
+    if (inSingle) {
+      if (char === "'" && sql[i + 1] === "'") i++
+      else if (char === "'") inSingle = false
       continue
     }
-    if (char === "'" || char === '"' || char === '`') {
-      quote = char
+    if (char === "'") {
+      inSingle = true
       plain += ' '
     } else if (char === '-' && sql[i + 1] === '-') {
       i = lineEnd(sql, i)
@@ -107,7 +107,7 @@ function hasSchemaQualifier(sql: string): boolean {
       plain += char
     }
   }
-  return /\b(?:main|temp)\s*\./i.test(plain)
+  return /(?:^|[^A-Za-z0-9_])(?:"main"|`main`|\[main\]|main|"temp"|`temp`|\[temp\]|temp)\s*\./i.test(plain)
 }
 
 /** A `;` outside a string or a comment ends a statement, and a second one is not ours to run. */

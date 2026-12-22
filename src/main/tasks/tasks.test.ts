@@ -119,7 +119,7 @@ function installHooks(): void {
     `const h = globalThis.__tasksTestHarness; export const addNotice = h.addNotice; export const fileNotice = h.fileNotice;`,
   )}`
   const storeStub = `data:text/javascript,${encodeURIComponent(
-    `const h = globalThis.__tasksTestHarness; export const watch = h.watch; export const readWatch = h.readWatch; export const commitWatch = h.commitWatch; export const recordTaskRun = h.recordTaskRun; export const getTaskMemory = h.getTaskMemory; export const saveTaskMemory = h.saveTaskMemory; export const clearTaskNote = h.clearTaskNote; export const forgetTaskData = h.forgetTaskData; export const markTaskRead = h.markTaskRead; export const taskUnreadCounts = h.taskUnreadCounts;`,
+    `const h = globalThis.__tasksTestHarness; export const watch = h.watch; export const readWatch = h.readWatch; export const commitWatch = h.commitWatch; export const recordTaskRun = h.recordTaskRun; export const getTaskMemory = h.getTaskMemory; export const saveTaskMemory = h.saveTaskMemory; export const clearTaskNote = h.clearTaskNote; export const forgetTaskData = h.forgetTaskData; export const markTaskRead = h.markTaskRead; export const syncArchivedStoreScope = h.syncArchivedStoreScope ?? (async () => undefined); export const taskUnreadCounts = h.taskUnreadCounts;`,
   )}`
 
   registerHooks({

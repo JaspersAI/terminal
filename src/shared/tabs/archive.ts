@@ -17,6 +17,8 @@ import { isTabColor } from './tabs.ts'
 export interface StoredArchivedWorkspace extends ArchivedWorkspace {
   /** Highest room sequence number inside the archived tab. */
   loopSeq: number
+  /** Room ids (`f1`, `f2`, ...) kept inside this archived tab so cross-tab tasks skip cleanly while archived. */
+  roomIds: string[]
   /** Canonical chat keys (`<tabId>/<loopId>` or carried `loop.chat`) of all rooms in the tab. */
   chats: string[]
   /** Task ids paused with this tab so permanent deletion can clean up their store records. */
@@ -78,13 +80,16 @@ export function summarizeArchivedWorkspace(
   }
   const closed = loops.closed ?? []
   let loopSeq = loops.seq
+  const roomIds = new Set<string>()
   const chats = new Set<string>()
   for (const room of loops.list) {
     loopSeq = Math.max(loopSeq, loopNumber(room.id))
+    roomIds.add(room.id)
     chats.add(loopChat(tab.id, room))
   }
   for (const shut of closed) {
     loopSeq = Math.max(loopSeq, loopNumber(shut.loop.id))
+    roomIds.add(shut.loop.id)
     chats.add(loopChat(tab.id, shut.loop))
   }
   const color = tab.color && isTabColor(tab.color) ? tab.color.toLowerCase() : null
@@ -98,6 +103,7 @@ export function summarizeArchivedWorkspace(
     viewCount,
     taskCount: tasks.length,
     loopSeq,
+    roomIds: [...roomIds],
     chats: [...chats],
     taskIds: tasks.map((t) => t.id),
   }
@@ -146,6 +152,7 @@ export function readArchivedWorkspaces(raw: unknown, activeIds: ReadonlySet<stri
       viewCount: nonNegInt(rec.viewCount),
       taskCount: nonNegInt(rec.taskCount),
       loopSeq: nonNegInt(rec.loopSeq),
+      roomIds: strings(rec.roomIds),
       chats: strings(rec.chats),
       taskIds: strings(rec.taskIds),
     })
@@ -187,6 +194,15 @@ export function archivedTaskIdsSet(archived: readonly Pick<StoredArchivedWorkspa
   const ids = new Set<string>()
   for (const tab of archived) {
     for (const id of tab.taskIds) ids.add(id)
+  }
+  return ids
+}
+
+/** Union of all room ids (`f1`, `f2`, ...) currently held inside archived tabs. */
+export function archivedRoomIdsSet(archived: readonly Pick<StoredArchivedWorkspace, 'roomIds'>[]): Set<string> {
+  const ids = new Set<string>()
+  for (const tab of archived) {
+    for (const id of tab.roomIds ?? []) ids.add(id)
   }
   return ids
 }

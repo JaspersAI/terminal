@@ -1,5 +1,5 @@
-import { DatabaseSync, type StatementSync } from 'node:sqlite'
-import { createHash } from 'node:crypto'
+import { DatabaseSync, constants as sqliteConstants, type StatementSync } from 'node:sqlite'
+import { createHash, randomBytes } from 'node:crypto'
 import { chmodSync, mkdirSync, statSync } from 'node:fs'
 import path from 'node:path'
 import type { Citation } from '../shared/agent/citations.ts'
@@ -374,6 +374,30 @@ export function openStore(file: string): Store {
   prepareRuns(db)
 
   const reader = new DatabaseSync(file, { readOnly: true })
+  const archiveViewPrefix = `_av_${randomBytes(12).toString('hex')}_`
+  const PROTECTED_MAIN_TABLES = new Set([
+    'runs',
+    'run_rows',
+    'task_runs',
+    'task_state',
+    'watched',
+    'threads',
+    'exchanges',
+    'notifications',
+  ])
+  const PROTECTED_DOCS_TABLES = new Set([
+    'docs',
+    'docs_data',
+    'docs_idx',
+    'docs_content',
+    'docs_docsize',
+    'docs_config',
+  ])
+  const INTERNAL_ARCHIVE_TABLES = new Set(['_archived_workspaces', '_archived_tasks', '_archived_chats'])
+  const SQLITE_OK = sqliteConstants.SQLITE_OK
+  const SQLITE_DENY = sqliteConstants.SQLITE_DENY
+  const SQLITE_READ = sqliteConstants.SQLITE_READ
+
   db.exec('create temp table if not exists _archived_workspaces (id text primary key)')
   db.exec('create temp table if not exists _archived_tasks (id text primary key)')
   reader.exec('create temp table if not exists _archived_workspaces (id text primary key)')
@@ -381,7 +405,48 @@ export function openStore(file: string): Store {
   reader.exec('create temp table if not exists _archived_chats (id text primary key)')
   const archivedTasks = new Set<string>()
   let tempScopeActive = false
+  let tempDocsBuilt = false
   let tempDocsDirty = false
+
+  type Authorizer = (
+    actionCode: number,
+    arg1: string | null,
+    arg2: string | null,
+    dbName: string | null,
+    triggerOrView: string | null,
+  ) => number
+  const authorizableReader = reader as DatabaseSync & { setAuthorizer?: (cb: Authorizer | null) => void }
+  const setReaderAuthorizer = (cb: Authorizer | null): void => {
+    authorizableReader.setAuthorizer?.(cb)
+  }
+  const authorizeReader: Authorizer = (actionCode, arg1, _arg2, dbName, inner) => {
+    if (actionCode !== SQLITE_READ || arg1 === null) return SQLITE_OK
+    if (dbName === 'temp' && (arg1 === 'sqlite_temp_master' || arg1 === 'sqlite_temp_schema')) {
+      return SQLITE_DENY
+    }
+    if (!tempScopeActive) return SQLITE_OK
+    if (dbName === 'main' && PROTECTED_DOCS_TABLES.has(arg1)) return SQLITE_DENY
+    if (dbName === 'main' && PROTECTED_MAIN_TABLES.has(arg1)) {
+      return inner === `${archiveViewPrefix}${arg1}` ? SQLITE_OK : SQLITE_DENY
+    }
+    if (dbName === 'temp' && INTERNAL_ARCHIVE_TABLES.has(arg1)) {
+      return inner !== null && inner.startsWith(archiveViewPrefix) ? SQLITE_OK : SQLITE_DENY
+    }
+    if (dbName === 'temp' && arg1.startsWith(archiveViewPrefix)) {
+      const publicName = arg1.slice(archiveViewPrefix.length)
+      return inner === publicName || (inner !== null && inner.startsWith(archiveViewPrefix)) ? SQLITE_OK : SQLITE_DENY
+    }
+    return SQLITE_OK
+  }
+  const withoutAuthorizer = <T>(fn: () => T): T => {
+    setReaderAuthorizer(null)
+    try {
+      return fn()
+    } finally {
+      setReaderAuthorizer(authorizeReader)
+    }
+  }
+  setReaderAuthorizer(authorizeReader)
 
   const clearDbArchivedWorkspaces = db.prepare('delete from temp._archived_workspaces')
   const insertDbArchivedWorkspace = db.prepare('insert or ignore into temp._archived_workspaces (id) values (?)')
@@ -391,58 +456,106 @@ export function openStore(file: string): Store {
     'select distinct source from runs where workspace is null or workspace not in (select id from temp._archived_workspaces) order by source',
   )
   const deleteWorkspaceRunsStmt = db.prepare('delete from runs where workspace = ?')
+  const deleteTaskNotificationsStmt = db.prepare(
+    "delete from notifications where source = 'tasks' and (text like ? || ':%' or text like ? || ' %')",
+  )
 
-  const clearReaderWorkspaces = reader.prepare('delete from temp._archived_workspaces')
-  const insertReaderWorkspace = reader.prepare('insert or ignore into temp._archived_workspaces (id) values (?)')
-  const clearReaderTasks = reader.prepare('delete from temp._archived_tasks')
-  const insertReaderTask = reader.prepare('insert or ignore into temp._archived_tasks (id) values (?)')
-  const clearReaderChats = reader.prepare('delete from temp._archived_chats')
-  const insertReaderChat = reader.prepare('insert or ignore into temp._archived_chats (id) values (?)')
+  const clearReaderWorkspaces = withoutAuthorizer(() => reader.prepare('delete from temp._archived_workspaces'))
+  const insertReaderWorkspace = withoutAuthorizer(() =>
+    reader.prepare('insert or ignore into temp._archived_workspaces (id) values (?)'),
+  )
+  const clearReaderTasks = withoutAuthorizer(() => reader.prepare('delete from temp._archived_tasks'))
+  const insertReaderTask = withoutAuthorizer(() =>
+    reader.prepare('insert or ignore into temp._archived_tasks (id) values (?)'),
+  )
+  const clearReaderChats = withoutAuthorizer(() => reader.prepare('delete from temp._archived_chats'))
+  const insertReaderChat = withoutAuthorizer(() =>
+    reader.prepare('insert or ignore into temp._archived_chats (id) values (?)'),
+  )
 
   const enableReaderArchiveViews = (): void => {
-    reader.exec(`
-      create temp view if not exists runs as
-        select * from main.runs where workspace is null or workspace not in (select id from temp._archived_workspaces);
-      create temp view if not exists run_rows as
-        select * from main.run_rows where run_id in (select id from temp.runs);
-      create temp view if not exists task_runs as
-        select * from main.task_runs where task_id not in (select id from temp._archived_tasks);
-      create temp view if not exists task_state as
-        select * from main.task_state where task_id not in (select id from temp._archived_tasks);
-      create temp view if not exists watched as
-        select * from main.watched where task not in (select id from temp._archived_tasks);
-      create temp view if not exists threads as
-        select * from main.threads where chat not in (select id from temp._archived_chats);
-      create temp view if not exists exchanges as
-        select * from main.exchanges where chat not in (select id from temp._archived_chats);
-      create virtual table if not exists temp.docs using fts5(text);
-    `)
+    const p = archiveViewPrefix
+    withoutAuthorizer(() => {
+      reader.exec(`
+        create temp view if not exists ${p}runs as
+          select * from main.runs where workspace is null or workspace not in (select id from temp._archived_workspaces);
+        create temp view if not exists runs as select * from temp.${p}runs;
+        create temp view if not exists ${p}run_rows as
+          select * from main.run_rows where run_id in (select id from temp.${p}runs);
+        create temp view if not exists run_rows as select * from temp.${p}run_rows;
+        create temp view if not exists ${p}task_runs as
+          select * from main.task_runs where task_id not in (select id from temp._archived_tasks);
+        create temp view if not exists task_runs as select * from temp.${p}task_runs;
+        create temp view if not exists ${p}task_state as
+          select * from main.task_state where task_id not in (select id from temp._archived_tasks);
+        create temp view if not exists task_state as select * from temp.${p}task_state;
+        create temp view if not exists ${p}watched as
+          select * from main.watched where task not in (select id from temp._archived_tasks);
+        create temp view if not exists watched as select * from temp.${p}watched;
+        create temp view if not exists ${p}threads as
+          select * from main.threads where chat not in (select id from temp._archived_chats);
+        create temp view if not exists threads as select * from temp.${p}threads;
+        create temp view if not exists ${p}exchanges as
+          select * from main.exchanges where chat not in (select id from temp._archived_chats);
+        create temp view if not exists exchanges as select * from temp.${p}exchanges;
+        create temp view if not exists ${p}notifications as
+          select * from main.notifications
+          where source != 'tasks'
+             or not exists (
+               select 1 from temp._archived_tasks t
+               where main.notifications.text like t.id || ':%'
+                  or main.notifications.text like t.id || ' %'
+             );
+        create temp view if not exists notifications as select * from temp.${p}notifications;
+      `)
+    })
     tempScopeActive = true
     tempDocsDirty = true
   }
 
   const disableReaderArchiveViews = (): void => {
     if (!tempScopeActive) return
-    reader.exec(`
-      drop table if exists temp.docs;
-      drop view if exists temp.exchanges;
-      drop view if exists temp.threads;
-      drop view if exists temp.watched;
-      drop view if exists temp.task_state;
-      drop view if exists temp.task_runs;
-      drop view if exists temp.run_rows;
-      drop view if exists temp.runs;
-    `)
+    const p = archiveViewPrefix
+    withoutAuthorizer(() => {
+      reader.exec(`
+        drop table if exists temp.docs;
+        drop view if exists temp.notifications;
+        drop view if exists temp.${p}notifications;
+        drop view if exists temp.exchanges;
+        drop view if exists temp.${p}exchanges;
+        drop view if exists temp.threads;
+        drop view if exists temp.${p}threads;
+        drop view if exists temp.watched;
+        drop view if exists temp.${p}watched;
+        drop view if exists temp.task_state;
+        drop view if exists temp.${p}task_state;
+        drop view if exists temp.task_runs;
+        drop view if exists temp.${p}task_runs;
+        drop view if exists temp.run_rows;
+        drop view if exists temp.${p}run_rows;
+        drop view if exists temp.runs;
+        drop view if exists temp.${p}runs;
+      `)
+    })
     tempScopeActive = false
+    tempDocsBuilt = false
     tempDocsDirty = false
   }
 
-  const refreshTempDocs = (): void => {
-    if (!tempScopeActive || !tempDocsDirty) return
-    reader.exec(`
-      delete from temp.docs;
-      insert into temp.docs(rowid, text) select id, text from temp.runs where text is not null;
-    `)
+  const ensureTempDocs = (sql: string): void => {
+    if (!tempScopeActive || !/\bdocs\b/i.test(sql)) return
+    if (tempDocsBuilt && !tempDocsDirty) return
+    const p = archiveViewPrefix
+    withoutAuthorizer(() => {
+      if (!tempDocsBuilt) {
+        reader.exec('create virtual table if not exists temp.docs using fts5(text);')
+        tempDocsBuilt = true
+      }
+      reader.exec(`
+        delete from temp.docs;
+        insert into temp.docs(rowid, text) select id, text from temp.${p}runs where text is not null;
+      `)
+    })
     tempDocsDirty = false
   }
 
@@ -667,7 +780,7 @@ export function openStore(file: string): Store {
         trimCallRuns.run(run.source, run.argsHash, run.source, run.argsHash)
         trimSourceRuns.run(run.source, run.source)
         db.exec('commit')
-        if (tempScopeActive) tempDocsDirty = true
+        if (tempScopeActive && run.text !== null) tempDocsDirty = true
         return id
       } catch (error) {
         db.exec('rollback')
@@ -862,6 +975,7 @@ export function openStore(file: string): Store {
       deleteTaskRuns.run(taskId)
       deleteTaskState.run(taskId)
       deleteWatched.run(taskId)
+      deleteTaskNotificationsStmt.run(taskId, taskId)
     },
 
     forgetWorkspaceRuns(workspaceId) {
@@ -890,12 +1004,14 @@ export function openStore(file: string): Store {
       clearDbArchivedTasks.run()
       for (const id of taskIds) insertDbArchivedTask.run(id)
 
-      clearReaderWorkspaces.run()
-      for (const id of workspaces) insertReaderWorkspace.run(id)
-      clearReaderTasks.run()
-      for (const id of taskIds) insertReaderTask.run(id)
-      clearReaderChats.run()
-      for (const chat of chats) insertReaderChat.run(chat)
+      withoutAuthorizer(() => {
+        clearReaderWorkspaces.run()
+        for (const id of workspaces) insertReaderWorkspace.run(id)
+        clearReaderTasks.run()
+        for (const id of taskIds) insertReaderTask.run(id)
+        clearReaderChats.run()
+        for (const chat of chats) insertReaderChat.run(chat)
+      })
 
       if (workspaces.length > 0 || taskIds.length > 0 || chats.length > 0) {
         enableReaderArchiveViews()
@@ -934,7 +1050,7 @@ export function openStore(file: string): Store {
     query({ sql, limit }) {
       const refusal = checkQuery(sql)
       if (refusal) throw new Error(refusal)
-      refreshTempDocs()
+      ensureTempDocs(sql)
       const take = Math.min(Math.max(1, Math.trunc(limit ?? QUERY_LIMIT_DEFAULT)), QUERY_LIMIT_MAX)
       const statement = reader.prepare(sql)
       statement.setReadBigInts(false)

@@ -9,6 +9,7 @@ import type { Task } from '../tasks/tasks.ts'
 import {
   archivedChatsGone,
   archivedChatsSet,
+  archivedRoomIdsSet,
   archivedStoreScope,
   archivedTaskIdsSet,
   canArchiveTab,
@@ -158,6 +159,7 @@ test('summarizeArchivedWorkspace records room/view/task counts, chat keys, loopS
     viewCount: 1,
     taskCount: 1,
     loopSeq: 5,
+    roomIds: ['f2', 'f5'],
     chats: ['ws-2/f2', 'ws-old/f5'],
     taskIds: ['t9'],
   })
@@ -248,9 +250,10 @@ test('filterArchivedWorkspaces and formatArchiveSummary format Archive pane list
 
 test('archivedStoreScope and checkQuery isolate archived tabs data, tasks, and chats from agent queries', () => {
   const archived = [
-    { id: 'ws-2', taskIds: ['t2', 't3'], chats: ['ws-2/f2', 'ws-old/f5'] },
-    { id: 'ws-3', taskIds: ['t3', 't4'], chats: ['ws-3/f6'] },
+    { id: 'ws-2', roomIds: ['f2', 'f5'], taskIds: ['t2', 't3'], chats: ['ws-2/f2', 'ws-old/f5'] },
+    { id: 'ws-3', roomIds: ['f6'], taskIds: ['t3', 't4'], chats: ['ws-3/f6'] },
   ]
+  assert.deepEqual([...archivedRoomIdsSet(archived)], ['f2', 'f5', 'f6'])
   assert.deepEqual([...archivedTaskIdsSet(archived)], ['t2', 't3', 't4'])
   assert.deepEqual(archivedStoreScope(archived), {
     workspaces: ['ws-2', 'ws-3'],
@@ -259,5 +262,9 @@ test('archivedStoreScope and checkQuery isolate archived tabs data, tasks, and c
   })
   assert.equal(checkQuery("select * from runs where text = 'main.runs'"), null)
   assert.match(checkQuery('select * from main.runs')!, /schema qualifiers/i)
+  assert.match(checkQuery('select * from "main".runs')!, /schema qualifiers/i)
+  assert.match(checkQuery('select * from [main].runs')!, /schema qualifiers/i)
+  assert.match(checkQuery('select * from `main`.runs')!, /schema qualifiers/i)
   assert.match(checkQuery('select * from TEMP._archived_workspaces')!, /schema qualifiers/i)
+  assert.match(checkQuery('select * from "temp"._archived_workspaces')!, /schema qualifiers/i)
 })
