@@ -9,6 +9,7 @@ import {
 } from 'react'
 import { WORKSPACE_NAME_MAX, type Workspace } from '../../../shared/state'
 import { isSharedRoomTab, personName, tabSharing } from '../../../shared/collab/collab'
+import { canArchiveTab } from '../../../shared/tabs/archive'
 import {
   formatTabLabel,
   newTabButtonStyle,
@@ -44,12 +45,13 @@ const DETACH_DRAG_Y_PX = 40
  * Bottom Excel-style tab bar. Tabs have smooth rounded bottom corners, 10px column-label typography,
  * fixed standard width (16 chars, stepping down evenly to 12, 8, 6, 4 when many tabs are open, with
  * no horizontal scroll ever), mouse drag-to-reorder and drag-out-to-detach, and a right-click menu
- * (Add, Rename, Color with 32-color palette, Delete, Detach).
+ * (Add, Rename, Color with 32-color palette, Share, Detach, Archive, Delete).
  */
 export function TabBar({ workspaces, currentId }: Props): ReactElement {
   const scheme = useColorScheme()
   const isDark = scheme === 'dark'
   const collab = useAppState((s) => s.collab)
+  const allWorkspaces = useAppState((s) => s.workspaces)
   const barRef = useRef<HTMLDivElement>(null)
   const [barWidth, setBarWidth] = useState(1200)
   const [renamingId, setRenamingId] = useState<string | null>(null)
@@ -218,6 +220,7 @@ export function TabBar({ workspaces, currentId }: Props): ReactElement {
 
   const menuTab = menu ? workspaces.find((w) => w.id === menu.tabId) : undefined
   const menuSharing = menuTab ? tabSharing(collab, menuTab) : null
+  const archiveRefusal = menuTab ? canArchiveTab(allWorkspaces, menuTab.id) : null
   const plusSwatch = newTabButtonStyle(isDark, plusHovered)
 
   return (
@@ -461,6 +464,20 @@ export function TabBar({ workspaces, currentId }: Props): ReactElement {
             className="flex w-full items-center px-3 py-1.5 text-left hover:bg-muted disabled:opacity-40"
           >
             Detach
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            data-menu-archive
+            disabled={archiveRefusal !== null}
+            title={archiveRefusal ?? 'Archive tab to Settings > Archive'}
+            onClick={() => {
+              setMenu(null)
+              run(() => dispatch({ type: 'tab.archive', id: menuTab.id }))
+            }}
+            className="flex w-full items-center px-3 py-1.5 text-left hover:bg-muted disabled:opacity-40"
+          >
+            Archive
           </button>
           {menu.confirmingDelete ? (
             <div className="flex items-center justify-between border-t border-border px-3 py-1.5">

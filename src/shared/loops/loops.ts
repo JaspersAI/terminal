@@ -1531,13 +1531,20 @@ export function notOwn(grids: Record<number, Grid>, loops: readonly Loop[], loop
   return null
 }
 
-/** The chats of the rooms that were there and are not in any tab, open or closed: permanently deleted. */
-export function gone(prev: Record<string, Loops>, next: Record<string, Loops>): string[] {
+/** The chats of the rooms that were there and are not in any tab, open or closed (nor kept in archived tabs): permanently deleted. */
+export function gone(
+  prev: Record<string, Loops>,
+  next: Record<string, Loops>,
+  keepChats?: ReadonlySet<string>,
+): string[] {
   const stillKept = new Set(
     Object.entries(next).flatMap(([workspaceId, now]) =>
       [...now.list, ...(now.closed ?? []).map((one) => one.loop)].map((one) => loopChat(workspaceId, one)),
     ),
   )
+  if (keepChats) {
+    for (const chat of keepChats) stillKept.add(chat)
+  }
   return Object.entries(prev).flatMap(([workspaceId, had]) => {
     const all = [...had.list, ...(had.closed ?? []).map((one) => one.loop)]
     return all.map((one) => loopChat(workspaceId, one)).filter((chat) => !stillKept.has(chat))

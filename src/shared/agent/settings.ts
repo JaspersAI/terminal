@@ -22,6 +22,7 @@ export const SETTINGS_PANES = [
   'memory',
   'tasks',
   'data',
+  'archive',
   'appearance',
   'pro',
   'eye',
@@ -38,6 +39,7 @@ export const SETTINGS_PANE_LABELS: Record<SettingsPane, string> = {
   memory: 'Memory',
   tasks: 'Tasks',
   data: 'Data',
+  archive: 'Archive',
   appearance: 'Appearance',
   pro: 'Pro mode',
   eye: 'Eye',
@@ -58,6 +60,9 @@ const PANE_ALIASES: Record<string, SettingsPane> = {
   providers: 'llm',
   theme: 'appearance',
   budget: 'data',
+  archived: 'archive',
+  archived_tabs: 'archive',
+  tabs: 'archive',
 }
 
 export function isSettingsPane(value: unknown): value is SettingsPane {

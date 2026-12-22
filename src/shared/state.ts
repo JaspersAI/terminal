@@ -49,6 +49,24 @@ export interface Workspace {
   replicaKind?: 'room' | 'workspace'
 }
 
+/** A tab shelved in Settings > Archive; its grids, rooms, views, and tasks stay on disk until restored or permanently deleted. */
+export interface ArchivedWorkspace {
+  id: string
+  name: string
+  /** Optional hex color from the 32-color palette; null/undefined uses default grayscale. */
+  color?: string | null
+  /** Milliseconds since the epoch when the tab was archived. */
+  archivedAt: number
+  /** Open rooms on the tab's grid when archived. */
+  roomCount: number
+  /** Closed rooms kept inside the tab when archived. */
+  closedRoomCount: number
+  /** Views placed on the tab's grid when archived. */
+  viewCount: number
+  /** Scheduled tasks paused with the tab when archived. */
+  taskCount: number
+}
+
 /** Names are trimmed and capped. Main rejects anything else. */
 export const WORKSPACE_NAME_MAX = 80
 
@@ -257,6 +275,8 @@ export interface AppState {
   search: ProviderSetting | null
   /** Never empty: main creates the first workspace on load. */
   workspaces: Workspace[]
+  /** Tabs shelved in Settings > Archive, newest archived first. */
+  archivedWorkspaces?: ArchivedWorkspace[]
   /** Always the id of one of `workspaces`. */
   currentWorkspaceId: string
   /** The user's persistent grid size setting (columns × rows), remembered across restarts and applied to tabs. */
@@ -390,6 +410,9 @@ export type Action =
   | { type: 'tab.create'; window?: number }
   | { type: 'tab.rename'; id: string; name: string }
   | { type: 'tab.select'; id: string }
+  | { type: 'tab.archive'; id: string }
+  | { type: 'tab.restore'; id: string }
+  | { type: 'tab.deleteArchived'; id: string }
   | { type: 'tab.delete'; id: string }
   | { type: 'tab.color'; id: string; color: string | null }
   | { type: 'tab.reorder'; id: string; toIndex: number }

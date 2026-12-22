@@ -52,6 +52,7 @@ import {
   withLoopUpdated,
   type Loop,
   type LoopPatch,
+  type Loops,
   type LoopSpec,
 } from '../shared/loops/loops'
 import {
@@ -62,6 +63,7 @@ import {
   closedWithout,
   globalSeq,
   reopenAcrossTabs,
+  unifyTabRooms,
   withoutLoop,
   withoutRoomTasks,
 } from '../shared/loops/closed'
@@ -73,7 +75,7 @@ import { createQuestions, type Asking } from './agent/utils/questions'
 import { knownSecrets } from './agent/utils/settings'
 import { readProMode } from '../shared/app/pro-mode'
 import { addNotice, setUnread } from './app/notices'
-import { markRead } from './data/store'
+import { forgetTaskData, markRead } from './data/store'
 import { parseClockRule } from '../shared/tasks/clock-rule'
 import {
   findProvider,
@@ -93,6 +95,12 @@ import {
   type SecretRequest,
 } from '../shared/state'
 import { isTabColor, reorderTabs } from '../shared/tabs/tabs'
+import {
+  canArchiveTab,
+  nextCurrentAfterArchive,
+  restoreArchivedTasks,
+  summarizeArchivedWorkspace,
+} from '../shared/tabs/archive'
 import type { TaskCall, TaskInput, TaskKind, TaskObserve, TaskPatch } from '../shared/tasks/tasks'
 import { connectionsOf } from './plugins/connections'
 import { secretProgress, secretRefs, type SecretProgress } from '../shared/plugins/connections'
@@ -144,6 +152,7 @@ import { authorizePluginSecret, clearPluginSecret } from './plugins/secret-oauth
 import { getLive } from './plugins/live'
 import { getView } from './plugins/registry'
 import { RESEARCH_PLUGIN, researchLiveText, researchRoomOf } from '../shared/plugins/live'
+import { readArchivedWorkspace, writeArchivedWorkspace } from './persist'
 import { seal } from './secrets'
 import { getState, update, subscribe } from './state'
 import { setOpenAtLogin } from './app/background'
@@ -181,6 +190,9 @@ const HANDLERS: Record<Action['type'], Handler> = {
   'tab.create': (raw) => createWorkspace(raw.window === undefined ? undefined : asWindow(raw.window)),
   'tab.rename': (raw) => renameWorkspace(asString(raw.id), asString(raw.name)),
   'tab.select': (raw) => selectWorkspace(asString(raw.id)),
+  'tab.archive': (raw) => archiveWorkspace(asString(raw.id)),
+  'tab.restore': (raw) => restoreWorkspace(asString(raw.id)),
+  'tab.deleteArchived': (raw) => deleteArchivedWorkspace(asString(raw.id)),
   'tab.delete': (raw) => deleteWorkspace(asString(raw.id)),
   'tab.color': (raw) =>
     colorWorkspace(asString(raw.id), raw.color === null || raw.color === undefined ? null : asString(raw.color)),
@@ -872,7 +884,7 @@ export function createWorkspace(targetWindow?: number): void {
       ...newWorkspace(state.workspaces),
       ...(targetWindow && targetWindow > MAIN_WINDOW ? { window: targetWindow } : {}),
     }
-    const seq = globalSeq(state.loops)
+    const seq = globalSeq(state.loops, state.archivedWorkspaces)
     return {
       ...state,
       workspaces: [...state.workspaces, workspace],
@@ -951,6 +963,123 @@ export function selectWorkspace(id: string): void {
     if (!state.workspaces.some((w) => w.id === id)) throw new Error('Unknown tab.')
     return state.currentWorkspaceId === id ? state : { ...state, currentWorkspaceId: id }
   })
+}
+
+function stripShareIdsFromLoops(loops: Loops): Loops {
+  const clear = (loop: Loop): Loop => {
+    if (!loop.shareId) return loop
+    const { shareId: _was, ...plain } = loop
+    return plain
+  }
+  const list = loops.list.map(clear)
+  const closed = loops.closed?.map((one) => ({ ...one, loop: clear(one.loop) }))
+  return closed && closed.length > 0 ? { ...loops, list, closed } : { seq: loops.seq, list }
+}
+
+/**
+ * Shelves an owned tab into Settings > Archive: stops its active room runs and sharing, persists
+ * its full grids, rooms, views, and paused tasks to disk, and removes it from the active tab bar.
+ */
+export function archiveWorkspace(id: string): void {
+  const initial = getState()
+  const refusal = canArchiveTab(initial.workspaces, id)
+  if (refusal) throw new Error(refusal)
+  if (initial.tasks.some((t) => t.workspaceId === id && t.running)) throw new Error('A task of this tab is running.')
+  const tab = initial.workspaces.find((one) => one.id === id)!
+  const shareIds = new Set<string>()
+  if (tab.shareId) shareIds.add(tab.shareId)
+  for (const room of initial.loops[id]?.list ?? []) {
+    if (room.shareId && !room.replica) shareIds.add(room.shareId)
+  }
+  for (const shareId of shareIds) void stopSharing(shareId).catch(() => undefined)
+  update((state) => {
+    const check = canArchiveTab(state.workspaces, id)
+    if (check) throw new Error(check)
+    if (state.tasks.some((t) => t.workspaceId === id && t.running)) throw new Error('A task of this tab is running.')
+    const target = state.workspaces.find((w) => w.id === id)!
+    const tabGrids = state.grids[id] ?? {}
+    const tabLoops = stripShareIdsFromLoops(state.loops[id] ?? NO_LOOPS)
+    const tabTasks = state.tasks.filter((t) => t.workspaceId === id)
+    const remainingTasks = tabTasks.length > 0 ? state.tasks.filter((t) => t.workspaceId !== id) : state.tasks
+    const now = Date.now()
+    writeArchivedWorkspace(id, tabGrids, tabLoops, tabTasks)
+    const summary = summarizeArchivedWorkspace(target, tabGrids, tabLoops, tabTasks, now)
+    const workspaces = state.workspaces.filter((w) => w.id !== id)
+    const nextCurrentId = nextCurrentAfterArchive(state.workspaces, id, state.currentWorkspaceId)
+    const grids = { ...state.grids }
+    delete grids[id]
+    const loops = { ...state.loops }
+    delete loops[id]
+    const archivedWorkspaces = [summary, ...state.archivedWorkspaces.filter((w) => w.id !== id)]
+    const secretRequests = state.secretRequests.filter((one) => one.place?.workspaceId !== id)
+    const welcome = state.welcome?.workspaceId === id ? null : state.welcome
+    return {
+      ...state,
+      workspaces,
+      archivedWorkspaces,
+      currentWorkspaceId: nextCurrentId,
+      grids,
+      loops,
+      tasks: remainingTasks,
+      secretRequests,
+      welcome,
+    }
+  })
+}
+
+/**
+ * Restores an archived tab back to the bottom tab bar with its full grids, rooms, views, color,
+ * and scheduled tasks intact, and selects it as the active tab.
+ */
+export function restoreWorkspace(id: string): void {
+  const initial = getState()
+  const archived = initial.archivedWorkspaces.find((w) => w.id === id)
+  if (!archived) throw new Error('Unknown archived tab.')
+  const stored = readArchivedWorkspace(id, initial.windows, initial.gridSize)
+  update((state) => {
+    const entry = state.archivedWorkspaces.find((w) => w.id === id)
+    if (!entry) return state
+    const restoredTab: Workspace = {
+      id: entry.id,
+      name: entry.name,
+      ...(entry.color ? { color: entry.color } : {}),
+    }
+    const workspaces = [...state.workspaces, restoredTab]
+    const nextArchived = state.archivedWorkspaces.filter((w) => w.id !== id)
+    const seq = Math.max(stored.loops.seq, globalSeq(state.loops, nextArchived))
+    const rawGrids = { ...state.grids, [entry.id]: stored.grids }
+    const rawLoops = { ...state.loops, [entry.id]: { ...stored.loops, seq } }
+    const unified = unifyTabRooms(workspaces, rawGrids, rawLoops)
+    const tasks = restoreArchivedTasks(stored.tasks, state.tasks, entry.id, Date.now())
+    return {
+      ...state,
+      workspaces,
+      archivedWorkspaces: nextArchived,
+      currentWorkspaceId: entry.id,
+      grids: unified.grids,
+      loops: unified.loops,
+      tasks,
+    }
+  })
+}
+
+/**
+ * Permanently deletes an archived tab: removes it from Settings > Archive, cleans up its workspace
+ * directory on disk, forgets its rooms' conversation threads (via `watchLoops`), and purges its
+ * archived tasks' store data.
+ */
+export function deleteArchivedWorkspace(id: string): void {
+  let taskIdsToForget: string[] = []
+  update((state) => {
+    const entry = state.archivedWorkspaces.find((w) => w.id === id)
+    if (!entry) throw new Error('Unknown archived tab.')
+    taskIdsToForget = entry.taskIds
+    return {
+      ...state,
+      archivedWorkspaces: state.archivedWorkspaces.filter((w) => w.id !== id),
+    }
+  })
+  for (const taskId of taskIdsToForget) void forgetTaskData(taskId)
 }
 
 /**
@@ -1075,7 +1204,7 @@ export function placeChecked(
       content,
       { title: view?.title, plugin: view?.plugin ?? null },
       now,
-      globalSeq(getState().loops),
+      globalSeq(getState().loops, getState().archivedWorkspaces),
     )
     const defaultSize = placement.replace === undefined ? (placement.size ?? defaultRoomSize(window)) : placement.size
     const placed = changeWindow(
@@ -1120,7 +1249,12 @@ export function createLoop(
   placement: Placement,
 ): { loop: Loop; element: GridElement } {
   ownTab(workspaceId)
-  const made = withLoopAsked(loopsOf(workspaceId), spec, Date.now(), globalSeq(getState().loops))
+  const made = withLoopAsked(
+    loopsOf(workspaceId),
+    spec,
+    Date.now(),
+    globalSeq(getState().loops, getState().archivedWorkspaces),
+  )
   const { element } = changeGrid(
     workspaceId,
     window,
@@ -1170,7 +1304,12 @@ export async function startTeammateChat(accountId: string, preferredWorkspaceId?
     )
   } catch (err) {
     if (!message(err).startsWith('grid_full:')) throw err
-    const made = withLoopAsked(loopsOf(targetTab.id), spec, Date.now(), globalSeq(getState().loops))
+    const made = withLoopAsked(
+      loopsOf(targetTab.id),
+      spec,
+      Date.now(),
+      globalSeq(getState().loops, getState().archivedWorkspaces),
+    )
     createdLoop = made.loop
     changeWindow(
       targetTab.id,
