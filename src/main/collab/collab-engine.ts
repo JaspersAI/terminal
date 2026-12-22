@@ -73,6 +73,7 @@ export interface CollabEngineState {
   gridSize?: GridSize
   grids: Record<string, Record<number, Grid>>
   loops: Record<string, Loops>
+  loopSeq?: number
   sources: Record<string, Pick<SourceInfo, 'plugin' | 'scope' | 'noStore' | 'writes'>>
   jaspers: { email: string | null }
   collab: CollabState
@@ -875,7 +876,10 @@ export function createCollabEngine<S extends CollabEngineState>(deps: CollabEngi
           grids: { ...next.grids, [tabId]: deps.emptyGrids(next) },
           loops: {
             ...next.loops,
-            [tabId]: { seq: globalSeq(next.loops, next.archivedWorkspaces, next.archivedRooms), list: [] },
+            [tabId]: {
+              seq: globalSeq(next.loops, next.archivedWorkspaces, next.archivedRooms, next.loopSeq ?? 0),
+              list: [],
+            },
           },
         }
       }
@@ -903,13 +907,14 @@ export function createCollabEngine<S extends CollabEngineState>(deps: CollabEngi
       }
       for (const ref of structure.rooms) {
         const placed = withReplicaRoom(next.grids[tabId] ?? {}, next.loops[tabId] ?? NO_LOOPS, shareId, ref, {
-          minSeq: globalSeq(next.loops, next.archivedWorkspaces, next.archivedRooms),
+          minSeq: globalSeq(next.loops, next.archivedWorkspaces, next.archivedRooms, next.loopSeq ?? 0),
           mirror,
           at,
           gridSize: next.gridSize,
         })
         next = {
           ...next,
+          ...(next.loopSeq !== undefined ? { loopSeq: Math.max(next.loopSeq, placed.loops.seq) } : {}),
           grids: { ...next.grids, [tabId]: placed.grids },
           loops: { ...next.loops, [tabId]: placed.loops },
         }

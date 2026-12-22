@@ -304,7 +304,7 @@ export function LoopsDialog({ onClose }: Props): ReactElement {
               <button
                 type="button"
                 id="archive-all-closed-rooms"
-                title="Move all closed rooms into Settings > Archive and hide them from the agent"
+                title="Move all closed rooms into Settings > Archive (hides them, their conversations, and their tasks from the agent)"
                 onClick={() => act({ type: 'room.archiveAllClosed' })}
                 className={BUTTON}
               >
@@ -635,7 +635,7 @@ function LogRow({
             <button
               type="button"
               data-archive
-              title="Move room to Settings > Archive and hide it from the agent"
+              title="Move room to Settings > Archive (hides the room, its conversation, and its tasks from the agent)"
               onClick={onArchive}
               className={BUTTON}
             >

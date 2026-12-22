@@ -441,3 +441,25 @@ export function formatArchiveSummary(
   if (tab.taskCount > 0) parts.push(`${tab.taskCount} ${tab.taskCount === 1 ? 'task' : 'tasks'}`)
   return parts.length > 0 ? parts.join(' · ') : 'Empty tab'
 }
+
+/** Confirmation prompt for direct tab deletion naming what will be permanently removed vs kept by Archive. */
+export function tabDeleteWarning(roomCount: number, taskCount: number): string {
+  const rooms = Math.max(0, Math.trunc(roomCount))
+  const tasks = Math.max(0, Math.trunc(taskCount))
+  if (rooms > 0 && tasks > 0) {
+    const roomPart = rooms === 1 ? '1 room, its conversation' : `${rooms} rooms, their conversations`
+    const taskPart = tasks === 1 ? '1 task' : `${tasks} tasks`
+    return `Delete ${roomPart}, and ${taskPart} permanently? Archive keeps them.`
+  }
+  if (rooms > 0) {
+    return rooms === 1
+      ? 'Delete 1 room and its conversation permanently? Archive keeps it.'
+      : `Delete ${rooms} rooms and their conversations permanently? Archive keeps them.`
+  }
+  if (tasks > 0) {
+    return tasks === 1
+      ? 'Delete this tab and 1 task permanently? Archive keeps it.'
+      : `Delete this tab and ${tasks} tasks permanently? Archive keeps them.`
+  }
+  return 'Delete this tab permanently? Archive keeps it.'
+}

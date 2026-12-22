@@ -21,6 +21,7 @@ import {
   readArchivedWorkspaces,
   restoreArchivedTasks,
   summarizeArchivedWorkspace,
+  tabDeleteWarning,
   tasksForArchivedRoom,
   tasksForArchivedTab,
   toPublicArchivedRoom,
@@ -362,4 +363,19 @@ test('archived rooms validate on load, preserve chats/globalSeq/store scope, fil
   assert.equal(restoredToOriginal[0]!.workspaceId, 'ws-1')
   const restoredToFallback = restoreArchivedTasks(loaded[0]!.tasks, [], 'ws-2', 100_000, new Set(['ws-2']))
   assert.equal(restoredToFallback[0]!.workspaceId, 'ws-2')
+})
+
+test('globalSeq honors the persisted monotonic floor after deleting high-numbered tabs or rooms, and tabDeleteWarning names what will be deleted', () => {
+  // Even after a tab holding Room 26 is permanently deleted (no active or archived tabs hold f26),
+  // passing the persisted floor keeps globalSeq at 26 so the next room becomes f27.
+  assert.equal(globalSeq({ 'ws-1': { seq: 4, list: [] } }, [], [], 26), 26)
+  assert.equal(globalSeq({ 'ws-1': { seq: 30, list: [] } }, [], [], 26), 30)
+
+  assert.equal(
+    tabDeleteWarning(5, 2),
+    'Delete 5 rooms, their conversations, and 2 tasks permanently? Archive keeps them.',
+  )
+  assert.equal(tabDeleteWarning(1, 0), 'Delete 1 room and its conversation permanently? Archive keeps it.')
+  assert.equal(tabDeleteWarning(0, 1), 'Delete this tab and 1 task permanently? Archive keeps it.')
+  assert.equal(tabDeleteWarning(0, 0), 'Delete this tab permanently? Archive keeps it.')
 })

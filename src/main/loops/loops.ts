@@ -43,9 +43,12 @@ export function touchLoop(workspaceId: string, loopId: string, at = Date.now()):
   })
 }
 
-/** The tree with a workspace's loops replaced. */
+/** The tree with a workspace's loops replaced, advancing the monotonic global room counter when needed. */
 export function withLoops(state: MainState, workspaceId: string, loops: Loops): MainState {
-  return state.loops[workspaceId] === loops ? state : { ...state, loops: { ...state.loops, [workspaceId]: loops } }
+  const nextSeq = Math.max(state.loopSeq, loops.seq)
+  return state.loops[workspaceId] === loops && nextSeq === state.loopSeq
+    ? state
+    : { ...state, loopSeq: nextSeq, loops: { ...state.loops, [workspaceId]: loops } }
 }
 
 /**

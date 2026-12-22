@@ -27,7 +27,7 @@ import {
   type Loop,
   type Loops,
 } from '../shared/loops/loops'
-import { unifyTabRooms } from '../shared/loops/closed'
+import { globalSeq, unifyTabRooms } from '../shared/loops/closed'
 import { findProvider, signsIn } from '../shared/llm/providers'
 import type { Workspace, Budgets } from '../shared/state'
 import {
@@ -71,6 +71,8 @@ interface StateFile {
   search?: StoredProvider | null
   workspaces: Workspace[]
   archivedWorkspaces?: StoredArchivedWorkspace[]
+  /** Highest room number ever issued across the app; never lowered when tabs or rooms are deleted. */
+  loopSeq?: number
   currentWorkspaceId: string
   /** The user's persistent grid size setting. Files from before it have none, and take their workspaces' size or 16 × 12. */
   gridSize?: GridSize
@@ -249,6 +251,9 @@ export function load(): MainState {
   }
   const archivedRoomsFile = readJson<Partial<ArchivedRoomsFile>>(archivedRoomsPath())
   const archivedRooms = readArchivedRooms(archivedRoomsFile?.rooms, activeRoomIds)
+  const storedLoopSeq =
+    typeof state.loopSeq === 'number' && Number.isInteger(state.loopSeq) && state.loopSeq >= 0 ? state.loopSeq : 0
+  const loopSeq = globalSeq(loops, archivedWorkspaces, archivedRooms, storedLoopSeq)
   const eye = readEye(state.eye)
   // An install is told apart by an id made once. A file without one gets it now, and it is written with
   // the first change, as the workspace patches above are.
@@ -273,6 +278,7 @@ export function load(): MainState {
     gridSize,
     grids,
     loops,
+    loopSeq,
     windows,
     // The registry fills these in as it registers; nothing about views or sources comes off disk.
     views: {},
@@ -489,6 +495,7 @@ export function save(next: MainState, prev: MainState): void {
     next.search !== prev.search ||
     next.workspaces !== prev.workspaces ||
     next.archivedWorkspaces !== prev.archivedWorkspaces ||
+    next.loopSeq !== prev.loopSeq ||
     next.currentWorkspaceId !== prev.currentWorkspaceId ||
     gridSizeChanged ||
     next.windows !== prev.windows ||
@@ -560,6 +567,7 @@ export function flush(): void {
       search: latest.search,
       workspaces: latest.workspaces,
       archivedWorkspaces: latest.archivedWorkspaces,
+      loopSeq: latest.loopSeq,
       currentWorkspaceId: latest.currentWorkspaceId,
       gridSize: latest.gridSize ?? DEFAULT_SIZE,
       windows: latest.windows,

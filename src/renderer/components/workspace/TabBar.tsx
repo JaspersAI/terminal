@@ -9,7 +9,7 @@ import {
 } from 'react'
 import { WORKSPACE_NAME_MAX, type Workspace } from '../../../shared/state'
 import { isSharedRoomTab, personName, tabSharing } from '../../../shared/collab/collab'
-import { canArchiveTab } from '../../../shared/tabs/archive'
+import { canArchiveTab, tabDeleteWarning, tasksForArchivedTab } from '../../../shared/tabs/archive'
 import {
   formatTabLabel,
   newTabButtonStyle,
@@ -52,6 +52,9 @@ export function TabBar({ workspaces, currentId }: Props): ReactElement {
   const isDark = scheme === 'dark'
   const collab = useAppState((s) => s.collab)
   const allWorkspaces = useAppState((s) => s.workspaces)
+  const loopsByTab = useAppState((s) => s.loops)
+  const closedLoopsByTab = useAppState((s) => s.closedLoops)
+  const tasks = useAppState((s) => s.tasks)
   const barRef = useRef<HTMLDivElement>(null)
   const [barWidth, setBarWidth] = useState(1200)
   const [renamingId, setRenamingId] = useState<string | null>(null)
@@ -221,6 +224,15 @@ export function TabBar({ workspaces, currentId }: Props): ReactElement {
   const menuTab = menu ? workspaces.find((w) => w.id === menu.tabId) : undefined
   const menuSharing = menuTab ? tabSharing(collab, menuTab) : null
   const archiveRefusal = menuTab ? canArchiveTab(allWorkspaces, menuTab.id) : null
+  const menuDeletePrompt = menuTab
+    ? (() => {
+        const openRooms = loopsByTab[menuTab.id] ?? []
+        const closedRooms = closedLoopsByTab[menuTab.id] ?? []
+        const roomIds = new Set([...openRooms.map((r) => r.id), ...closedRooms.map((r) => r.id)])
+        const affectedTasks = tasksForArchivedTab(tasks, menuTab.id, roomIds)
+        return tabDeleteWarning(roomIds.size, affectedTasks.length)
+      })()
+    : 'Delete this tab permanently? Archive keeps it.'
   const plusSwatch = newTabButtonStyle(isDark, plusHovered)
 
   return (
@@ -480,9 +492,16 @@ export function TabBar({ workspaces, currentId }: Props): ReactElement {
             Archive
           </button>
           {menu.confirmingDelete ? (
-            <div className="flex items-center justify-between border-t border-border px-3 py-1.5">
-              <span className="text-[10px] text-muted-foreground">Delete tab?</span>
-              <div className="flex gap-1.5">
+            <div className="border-t border-border px-3 py-2">
+              <p className="text-[11px] leading-snug text-muted-foreground">{menuDeletePrompt}</p>
+              <div className="mt-2 flex items-center justify-end gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setMenu({ ...menu, confirmingDelete: false })}
+                  className="border border-border px-2 py-0.5 text-muted-foreground hover:bg-muted"
+                >
+                  Keep
+                </button>
                 <button
                   type="button"
                   data-confirm-close-tab={menuTab.id}
@@ -490,16 +509,9 @@ export function TabBar({ workspaces, currentId }: Props): ReactElement {
                     setMenu(null)
                     run(() => dispatch({ type: 'tab.delete', id: menuTab.id }))
                   }}
-                  className="px-1.5 py-0.5 text-destructive hover:bg-muted"
+                  className="border border-destructive px-2 py-0.5 text-destructive hover:bg-muted"
                 >
-                  Delete
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setMenu({ ...menu, confirmingDelete: false })}
-                  className="px-1.5 py-0.5 text-muted-foreground hover:bg-muted"
-                >
-                  Keep
+                  Delete permanently
                 </button>
               </div>
             </div>

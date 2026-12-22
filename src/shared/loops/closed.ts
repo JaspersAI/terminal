@@ -384,13 +384,14 @@ export function searchRooms<T extends LogEntry & { workspaceName?: string }>(
   })
 }
 
-/** The highest room sequence number across all active tabs, archived tabs, and archived rooms, so every new room gets a globally unique number. */
+/** The highest room sequence number across all active tabs, archived tabs, archived rooms, and the persisted monotonic floor, so room numbers are never reused even after permanent deletion. */
 export function globalSeq(
   loopsByTab: Record<string, Loops>,
   archivedTabs: readonly { loopSeq?: number }[] = [],
   archivedRooms: readonly { closed: { loop: { id: string } } }[] = [],
+  floor = 0,
 ): number {
-  let max = 0
+  let max = Number.isInteger(floor) && floor > 0 ? floor : 0
   for (const one of Object.values(loopsByTab)) {
     if (one.seq > max) max = one.seq
     for (const r of one.list) max = Math.max(max, loopNumber(r.id))

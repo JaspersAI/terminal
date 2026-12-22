@@ -907,13 +907,14 @@ export function createWorkspace(targetWindow?: number): void {
       ...newWorkspace(state.workspaces),
       ...(targetWindow && targetWindow > MAIN_WINDOW ? { window: targetWindow } : {}),
     }
-    const seq = globalSeq(state.loops, state.archivedWorkspaces, state.archivedRooms)
+    const seq = globalSeq(state.loops, state.archivedWorkspaces, state.archivedRooms, state.loopSeq)
     return {
       ...state,
       workspaces: [...state.workspaces, workspace],
       currentWorkspaceId: targetWindow && targetWindow > MAIN_WINDOW ? state.currentWorkspaceId : workspace.id,
       grids: { ...state.grids, [workspace.id]: withWindows({}, state.windows, state.gridSize) },
       loops: { ...state.loops, [workspace.id]: { seq, list: [] } },
+      loopSeq: seq,
     }
   })
 }
@@ -1009,52 +1010,47 @@ export function archiveWorkspace(id: string): void {
   const initial = getState()
   const refusal = canArchiveTab(initial.workspaces, id)
   if (refusal) throw new Error(refusal)
-  const initialGrids = initial.grids[id] ?? {}
-  const initialLoops = stripShareIdsFromLoops(initial.loops[id] ?? NO_LOOPS)
-  const initialRoomIds = roomIdsOfLoops(initialLoops)
-  const initialTasks = tasksForArchivedTab(initial.tasks, id, initialRoomIds)
-  if (initialTasks.some((t) => t.running)) {
+  const target = initial.workspaces.find((one) => one.id === id)!
+  const tabGrids = initial.grids[id] ?? {}
+  const tabLoops = stripShareIdsFromLoops(initial.loops[id] ?? NO_LOOPS)
+  const tabRoomIds = roomIdsOfLoops(tabLoops)
+  const tabTasks = tasksForArchivedTab(initial.tasks, id, tabRoomIds)
+  if (tabTasks.some((t) => t.running)) {
     const why = 'A task of this tab is running.'
     addNotice('tabs', `Cannot archive tab: ${why}`)
     throw new Error(why)
   }
-  const tab = initial.workspaces.find((one) => one.id === id)!
   const shareIds = new Set<string>()
-  if (tab.shareId) shareIds.add(tab.shareId)
+  if (target.shareId) shareIds.add(target.shareId)
   for (const room of initial.loops[id]?.list ?? []) {
     if (room.shareId && !room.replica) shareIds.add(room.shareId)
   }
-  // Persist the archived tab's latest grids, rooms, and paused tasks to disk before mutating state
-  // so `update()` stays side-effect free and a failed disk write never removes an active tab.
-  writeArchivedWorkspace(id, initialGrids, initialLoops, initialTasks)
+  const now = Date.now()
+  const summary = summarizeArchivedWorkspace(target, tabGrids, tabLoops, tabTasks, now)
+  // Persist the exact archived snapshot to disk before mutating state so `update()` stays pure
+  // and the saved workspace.json always matches the archive summary in state.json.
+  writeArchivedWorkspace(id, tabGrids, tabLoops, tabTasks)
   for (const shareId of shareIds) void stopSharing(shareId).catch(() => undefined)
   void abortWorkspaceJobs(id, 'Tab archived.').catch(() => undefined)
+  const archivedTaskIdSet = new Set(tabTasks.map((t) => t.id))
   update((state) => {
     const check = canArchiveTab(state.workspaces, id)
     if (check) throw new Error(check)
-    const target = state.workspaces.find((w) => w.id === id)!
-    const tabGrids = state.grids[id] ?? {}
-    const tabLoops = stripShareIdsFromLoops(state.loops[id] ?? NO_LOOPS)
-    const tabRoomIds = roomIdsOfLoops(tabLoops)
-    const tabTasks = tasksForArchivedTab(state.tasks, id, tabRoomIds)
-    if (tabTasks.some((t) => t.running)) throw new Error('A task of this tab is running.')
-    const archivedTaskIdSet = new Set(tabTasks.map((t) => t.id))
     const remainingTasks = tabTasks.length > 0 ? state.tasks.filter((t) => !archivedTaskIdSet.has(t.id)) : state.tasks
-    const now = Date.now()
-    const summary = summarizeArchivedWorkspace(target, tabGrids, tabLoops, tabTasks, now)
     let workspaces = state.workspaces.filter((w) => w.id !== id)
     const grids = { ...state.grids }
     delete grids[id]
     const loops = { ...state.loops }
     delete loops[id]
     const archivedWorkspaces = [summary, ...state.archivedWorkspaces.filter((w) => w.id !== id)]
+    const loopSeq = globalSeq(loops, archivedWorkspaces, state.archivedRooms, state.loopSeq)
     let nextCurrentId = nextCurrentAfterArchive(state.workspaces, id, state.currentWorkspaceId)
     const hasOwnedMain = workspaces.some((w) => !w.replica && (w.window ?? MAIN_WINDOW) === MAIN_WINDOW)
     if (!hasOwnedMain) {
       const fresh = newWorkspace(workspaces)
       workspaces = [...workspaces, fresh]
       grids[fresh.id] = withWindows({}, state.windows, state.gridSize)
-      loops[fresh.id] = { seq: globalSeq(loops, archivedWorkspaces, state.archivedRooms), list: [] }
+      loops[fresh.id] = { seq: loopSeq, list: [] }
       nextCurrentId = fresh.id
     }
     const secretRequests = state.secretRequests.filter((one) => one.place?.workspaceId !== id)
@@ -1078,6 +1074,7 @@ export function archiveWorkspace(id: string): void {
       currentWorkspaceId: nextCurrentId,
       grids,
       loops,
+      loopSeq,
       tasks: remainingTasks,
       taskUnread,
       secretRequests,
@@ -1105,12 +1102,13 @@ export function restoreWorkspace(id: string): void {
     }
     const workspaces = [...state.workspaces, restoredTab]
     const nextArchived = state.archivedWorkspaces.filter((w) => w.id !== id)
-    const seq = Math.max(stored.loops.seq, globalSeq(state.loops, nextArchived, state.archivedRooms))
+    const seq = Math.max(stored.loops.seq, globalSeq(state.loops, nextArchived, state.archivedRooms, state.loopSeq))
     const rawGrids = { ...state.grids, [entry.id]: stored.grids }
     const rawLoops = { ...state.loops, [entry.id]: { ...stored.loops, seq } }
     const unified = unifyTabRooms(workspaces, rawGrids, rawLoops)
     const activeIds = new Set(workspaces.map((w) => w.id))
     const tasks = restoreArchivedTasks(stored.tasks, state.tasks, entry.id, Date.now(), activeIds)
+    const loopSeq = globalSeq(unified.loops, nextArchived, state.archivedRooms, Math.max(state.loopSeq, seq))
     return {
       ...state,
       workspaces,
@@ -1118,6 +1116,7 @@ export function restoreWorkspace(id: string): void {
       currentWorkspaceId: entry.id,
       grids: unified.grids,
       loops: unified.loops,
+      loopSeq,
       tasks,
     }
   })
@@ -1134,8 +1133,10 @@ export function deleteArchivedWorkspace(id: string): void {
     const entry = state.archivedWorkspaces.find((w) => w.id === id)
     if (!entry) throw new Error('Unknown archived tab.')
     taskIdsToForget = entry.taskIds
+    const loopSeq = globalSeq(state.loops, state.archivedWorkspaces, state.archivedRooms, state.loopSeq)
     return {
       ...state,
+      loopSeq,
       archivedWorkspaces: state.archivedWorkspaces.filter((w) => w.id !== id),
     }
   })
@@ -1173,6 +1174,7 @@ export function deleteWorkspace(id: string): void {
     if (deletingTasks.some((t) => t.running)) throw new Error('A task of this tab is running.')
     const deletingTaskIds = new Set(deletingTasks.map((t) => t.id))
     taskIdsToForget = [...deletingTaskIds]
+    const loopSeq = globalSeq(state.loops, state.archivedWorkspaces, state.archivedRooms, state.loopSeq)
     const workspaces = state.workspaces.filter((w) => w.id !== id)
     const nextCurrentId = workspaces[Math.min(index, workspaces.length - 1)]!.id
     const grids = { ...state.grids }
@@ -1200,6 +1202,7 @@ export function deleteWorkspace(id: string): void {
       currentWorkspaceId: state.currentWorkspaceId === id ? nextCurrentId : state.currentWorkspaceId,
       grids,
       loops,
+      loopSeq,
       tasks,
       taskUnread,
       secretRequests,
@@ -1382,7 +1385,7 @@ export function restoreArchivedRoom(roomId: string): void {
     const nextArchivedRooms = state.archivedRooms.filter((one) => one.closed.loop.id !== roomId)
     const seq = Math.max(
       targetLoops.seq,
-      globalSeq(state.loops, state.archivedWorkspaces, nextArchivedRooms),
+      globalSeq(state.loops, state.archivedWorkspaces, nextArchivedRooms, state.loopSeq),
       Number(roomId.slice(1)) || 0,
     )
     const staged: Loops = {
@@ -1406,6 +1409,7 @@ export function restoreArchivedRoom(roomId: string): void {
       currentWorkspaceId: targetTab.id,
       grids: { ...state.grids, [targetTab.id]: back.grids },
       loops: { ...state.loops, [targetTab.id]: back.loops },
+      loopSeq: Math.max(state.loopSeq, back.loops.seq),
       archivedRooms: nextArchivedRooms,
       tasks,
     }
@@ -1419,8 +1423,10 @@ export function deleteArchivedRoom(roomId: string): void {
     const entry = state.archivedRooms.find((one) => one.closed.loop.id === roomId)
     if (!entry) throw new Error('Unknown archived room.')
     taskIdsToForget = entry.tasks.map((t) => t.id)
+    const loopSeq = globalSeq(state.loops, state.archivedWorkspaces, state.archivedRooms, state.loopSeq)
     return {
       ...state,
+      loopSeq,
       archivedRooms: state.archivedRooms.filter((one) => one.closed.loop.id !== roomId),
     }
   })
@@ -1484,7 +1490,7 @@ export function placeChecked(
       content,
       { title: view?.title, plugin: view?.plugin ?? null },
       now,
-      globalSeq(getState().loops, getState().archivedWorkspaces, getState().archivedRooms),
+      globalSeq(getState().loops, getState().archivedWorkspaces, getState().archivedRooms, getState().loopSeq),
     )
     const defaultSize = placement.replace === undefined ? (placement.size ?? defaultRoomSize(window)) : placement.size
     const placed = changeWindow(
@@ -1533,7 +1539,7 @@ export function createLoop(
     loopsOf(workspaceId),
     spec,
     Date.now(),
-    globalSeq(getState().loops, getState().archivedWorkspaces, getState().archivedRooms),
+    globalSeq(getState().loops, getState().archivedWorkspaces, getState().archivedRooms, getState().loopSeq),
   )
   const { element } = changeGrid(
     workspaceId,
@@ -1588,7 +1594,7 @@ export async function startTeammateChat(accountId: string, preferredWorkspaceId?
       loopsOf(targetTab.id),
       spec,
       Date.now(),
-      globalSeq(getState().loops, getState().archivedWorkspaces, getState().archivedRooms),
+      globalSeq(getState().loops, getState().archivedWorkspaces, getState().archivedRooms, getState().loopSeq),
     )
     createdLoop = made.loop
     changeWindow(

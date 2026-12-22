@@ -73,6 +73,8 @@ export interface MainState {
   grids: Record<string, Record<number, Grid>>
   /** Each workspace's loops and the counter their ids come from. The keys are exactly the workspace ids. Saved in the workspace's own file, with its grids. */
   loops: Record<string, Loops>
+  /** Highest room number ever issued across the app; monotonically increasing and persisted in state.json so deleted tabs/rooms never allow room numbers to be reused. */
+  loopSeq: number
   /** The open extension windows' numbers, ascending. Persisted in state.json. */
   windows: number[]
   /** The registry's public shape. Built from what is registered, never read from disk. */

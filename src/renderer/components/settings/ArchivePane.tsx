@@ -39,8 +39,9 @@ export function ArchivePane(): ReactElement {
         )}
       </h3>
       <p className="mt-1 pr-8 text-sm text-muted-foreground">
-        Tabs and rooms you archived. Their jobs and context stay hidden from the agent until you restore them, or you
-        can delete them permanently.
+        Tabs and rooms you archived. Archived tabs hide their rooms, jobs, notifications, and stored data from the
+        agent; archived rooms hide their room record, conversation, and tasks (datasets fetched on a tab stay with that
+        tab). Restore any item to bring it back intact, or delete it permanently.
       </p>
       {totalCount > 0 && (
         <div className="mt-4">
