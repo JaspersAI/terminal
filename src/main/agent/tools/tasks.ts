@@ -415,7 +415,8 @@ const TOOLS: Tool[] = [
     },
     async run(input) {
       const taskId = given(input.taskId) ? asTaskId(input.taskId) : undefined
-      const archivedIds = archivedTaskIdsSet(getState().archivedWorkspaces ?? [])
+      const stateNow = getState()
+      const archivedIds = archivedTaskIdsSet(stateNow.archivedWorkspaces ?? [], stateNow.archivedRooms ?? [])
       if (taskId && archivedIds.has(taskId)) {
         throw new Error(`Unknown task ${taskId}.`)
       }

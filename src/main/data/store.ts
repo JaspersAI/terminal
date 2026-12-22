@@ -40,7 +40,8 @@ let stopArchiveWatch: (() => void) | null = null
 
 function currentArchivedScope(): ArchivedStoreScope {
   try {
-    return archivedStoreScope(getState().archivedWorkspaces ?? [])
+    const state = getState()
+    return archivedStoreScope(state.archivedWorkspaces ?? [], state.archivedRooms ?? [])
   } catch {
     return { workspaces: [], taskIds: [], chats: [] }
   }
@@ -133,8 +134,8 @@ export function startStore(): void {
   live = { child, rpc, ready, queue }
   if (!stopArchiveWatch) {
     stopArchiveWatch = subscribe((next, prev) => {
-      if (next.archivedWorkspaces !== prev.archivedWorkspaces) {
-        void syncArchivedStoreScope(archivedStoreScope(next.archivedWorkspaces ?? []))
+      if (next.archivedWorkspaces !== prev.archivedWorkspaces || next.archivedRooms !== prev.archivedRooms) {
+        void syncArchivedStoreScope(archivedStoreScope(next.archivedWorkspaces ?? [], next.archivedRooms ?? []))
       }
     })
   }

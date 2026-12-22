@@ -27,10 +27,15 @@ import {
   type Loop,
   type Loops,
 } from '../shared/loops/loops'
-import { unifyTabRooms } from '../shared/loops/closed'
+import { globalSeq, unifyTabRooms } from '../shared/loops/closed'
 import { findProvider, signsIn } from '../shared/llm/providers'
 import type { Workspace, Budgets } from '../shared/state'
-import { readArchivedWorkspaces, type StoredArchivedWorkspace } from '../shared/tabs/archive'
+import {
+  readArchivedRooms,
+  readArchivedWorkspaces,
+  type StoredArchivedRoom,
+  type StoredArchivedWorkspace,
+} from '../shared/tabs/archive'
 import { isTheme, type Theme } from '../shared/app/theme'
 import { EYE_OFF, readEye, type StoredEye } from '../shared/app/eye'
 import { SIGNED_OUT, loadTermsState, readStoredJaspers, type StoredJaspers } from '../shared/app/jaspers'
@@ -66,6 +71,8 @@ interface StateFile {
   search?: StoredProvider | null
   workspaces: Workspace[]
   archivedWorkspaces?: StoredArchivedWorkspace[]
+  /** Highest room number ever issued across the app; never lowered when tabs or rooms are deleted. */
+  loopSeq?: number
   currentWorkspaceId: string
   /** The user's persistent grid size setting. Files from before it have none, and take their workspaces' size or 16 × 12. */
   gridSize?: GridSize
@@ -115,6 +122,12 @@ interface TasksFile {
   tasks: Task[]
 }
 
+/** <userData>/archived-rooms.json: rooms shelved in Settings > Archive. */
+interface ArchivedRoomsFile {
+  version: 1
+  rooms: StoredArchivedRoom[]
+}
+
 const EMPTY: StateFile = {
   version: 1,
   termsAccepted: false,
@@ -141,6 +154,7 @@ const EMPTY: StateFile = {
 let latest: MainState | null = null
 let stateDirty = false
 let tasksDirty = false
+let archivedRoomsDirty = false
 const dirtyWorkspaces = new Set<string>()
 const deletedWorkspaces = new Set<string>()
 let timer: NodeJS.Timeout | null = null
@@ -151,6 +165,10 @@ function statePath(): string {
 
 function tasksPath(): string {
   return path.join(app.getPath('userData'), 'tasks.json')
+}
+
+function archivedRoomsPath(): string {
+  return path.join(app.getPath('userData'), 'archived-rooms.json')
 }
 
 function workspacePath(workspaceId: string): string {
@@ -226,6 +244,16 @@ export function load(): MainState {
     state.archivedWorkspaces,
     new Set(state.workspaces.map((w) => w.id)),
   )
+  const activeRoomIds = new Set<string>()
+  for (const one of Object.values(loops)) {
+    for (const r of one.list) activeRoomIds.add(r.id)
+    for (const c of one.closed ?? []) activeRoomIds.add(c.loop.id)
+  }
+  const archivedRoomsFile = readJson<Partial<ArchivedRoomsFile>>(archivedRoomsPath())
+  const archivedRooms = readArchivedRooms(archivedRoomsFile?.rooms, activeRoomIds)
+  const storedLoopSeq =
+    typeof state.loopSeq === 'number' && Number.isInteger(state.loopSeq) && state.loopSeq >= 0 ? state.loopSeq : 0
+  const loopSeq = globalSeq(loops, archivedWorkspaces, archivedRooms, storedLoopSeq)
   const eye = readEye(state.eye)
   // An install is told apart by an id made once. A file without one gets it now, and it is written with
   // the first change, as the workspace patches above are.
@@ -245,10 +273,12 @@ export function load(): MainState {
     search: state.search ?? null,
     workspaces: state.workspaces,
     archivedWorkspaces,
+    archivedRooms,
     currentWorkspaceId: state.currentWorkspaceId,
     gridSize,
     grids,
     loops,
+    loopSeq,
     windows,
     // The registry fills these in as it registers; nothing about views or sources comes off disk.
     views: {},
@@ -465,6 +495,7 @@ export function save(next: MainState, prev: MainState): void {
     next.search !== prev.search ||
     next.workspaces !== prev.workspaces ||
     next.archivedWorkspaces !== prev.archivedWorkspaces ||
+    next.loopSeq !== prev.loopSeq ||
     next.currentWorkspaceId !== prev.currentWorkspaceId ||
     gridSizeChanged ||
     next.windows !== prev.windows ||
@@ -486,6 +517,7 @@ export function save(next: MainState, prev: MainState): void {
     stateDirty = true
   }
   if (next.tasks !== prev.tasks || next.taskSeq !== prev.taskSeq) tasksDirty = true
+  if (next.archivedRooms !== prev.archivedRooms) archivedRoomsDirty = true
   const archivedIds = new Set(next.archivedWorkspaces.map((w) => w.id))
   for (const id of Object.keys(next.grids)) {
     deletedWorkspaces.delete(id)
@@ -505,7 +537,8 @@ export function save(next: MainState, prev: MainState): void {
     next.oauth !== prev.oauth ||
     gridSizeChanged ||
     tabGridSizesChanged ||
-    next.archivedWorkspaces !== prev.archivedWorkspaces
+    next.archivedWorkspaces !== prev.archivedWorkspaces ||
+    next.archivedRooms !== prev.archivedRooms
   ) {
     flush()
     return
@@ -534,6 +567,7 @@ export function flush(): void {
       search: latest.search,
       workspaces: latest.workspaces,
       archivedWorkspaces: latest.archivedWorkspaces,
+      loopSeq: latest.loopSeq,
       currentWorkspaceId: latest.currentWorkspaceId,
       gridSize: latest.gridSize ?? DEFAULT_SIZE,
       windows: latest.windows,
@@ -555,6 +589,10 @@ export function flush(): void {
   if (tasksDirty) {
     writeJson(tasksPath(), { version: 1, seq: latest.taskSeq, tasks: latest.tasks } satisfies TasksFile)
     tasksDirty = false
+  }
+  if (archivedRoomsDirty) {
+    writeJson(archivedRoomsPath(), { version: 1, rooms: latest.archivedRooms } satisfies ArchivedRoomsFile)
+    archivedRoomsDirty = false
   }
   for (const id of dirtyWorkspaces) {
     const grids = latest.grids[id]
