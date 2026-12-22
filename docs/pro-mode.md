@@ -77,7 +77,7 @@ To prevent ambient credential leakage:
 
 ## Getting files in and out
 
-`~/Jaspers/shell` is an ordinary folder on disk. A command can read files directly from `~/Desktop` or `~/Downloads`; for any other file, copy it into `~/Jaspers/shell`. Command writes are generally confined to `~/Jaspers/shell`, with exceptions for `/private/var/folders`, `/private/tmp`, and `/dev`. You can open `~/Jaspers/shell` at any time from **Settings > Pro mode > Show folder**.
+`~/Jaspers/shell` is an ordinary folder on disk. A command can read files directly from `~/Desktop` or `~/Downloads`; for any other file, copy it into `~/Jaspers/shell`. To export room views/conversations, panel text/outputs, SQLite query results, or combined Markdown/CSV/JSON reports directly into `~/Jaspers/shell` without transcribing rows through `run_shell` heredocs, the assistant uses `export_file` (confined strictly inside `~/Jaspers/shell` with symlink protection and a 10 MB size cap, usable both standalone and to stage inputs for Python/R/CLI scripts). Command writes are generally confined to `~/Jaspers/shell`, with exceptions for `/private/var/folders`, `/private/tmp`, and `/dev`. You can open `~/Jaspers/shell` at any time from **Settings > Pro mode > Show folder**.
 
 ## Audit log (`shell.jsonl`) and Eye telemetry exclusions
 

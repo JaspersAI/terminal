@@ -7,6 +7,7 @@ import { buildTools } from './tools/build'
 import { cellsTools } from './tools/cells'
 import { conversationTools } from './tools/conversation'
 import { storeTools, sourceTools } from './tools/data'
+import { exportTools } from './tools/export'
 import { loopsTools } from './tools/loops'
 import { gridTools } from './tools/grid'
 import { installTools } from './tools/installs'
@@ -47,6 +48,7 @@ export function allTools(context?: ToolContext): Tool[] {
     ...storeTools(),
     ...sourceTools(askForUnsetKey),
     ...webTools(),
+    ...exportTools(context),
     ...shellTools(context),
     ...buildTools(context),
     ...loopsTools(context),
