@@ -23,6 +23,8 @@ export interface ContextFactory {
   forCall(hosts: string[], workspace: string | null, secrets?: Record<string, string>): BackendContext
   /** Aborts every job with `reason` and resolves once they settle, or after the grace period. */
   abortJobs(reason: string): Promise<void>
+  /** Aborts jobs started from `workspaceId` with `reason` and resolves once they settle, or after the grace period. */
+  abortWorkspaceJobs(workspaceId: string, reason: string): Promise<void>
 }
 
 /** How long jobs get to save what they have after an abort before the host answers shutdown anyway. */
@@ -180,9 +182,9 @@ export function createContextFactory(rpc: Rpc, capabilities: Capability[], plugi
     },
   })
 
-  const running = new Map<string, { controller: AbortController; done: Promise<void> }>()
+  const running = new Map<string, { controller: AbortController; done: Promise<void>; workspace: string | null }>()
   const announce = (): void => rpc.notify('jobs.changed', { running: [...running.keys()] })
-  const jobs: BackendContext['jobs'] = {
+  const jobsFor = (workspace: string | null): BackendContext['jobs'] => ({
     start(key, run) {
       if (typeof key !== 'string' || !key) throw new Error('A job needs a key.')
       if (running.has(key)) throw new Error(`Job ${key} is already running.`)
@@ -197,14 +199,14 @@ export function createContextFactory(rpc: Rpc, capabilities: Capability[], plugi
           running.delete(key)
           announce()
         })
-      running.set(key, { controller, done })
+      running.set(key, { controller, done, workspace })
       announce()
     },
     abort(key, reason) {
       running.get(key)?.controller.abort(new Error(reason ?? 'stopped'))
     },
     running: () => [...running.keys()],
-  }
+  })
 
   const notify = (text: string): void => {
     rpc.notify('notify', { text: String(text) })
@@ -221,7 +223,7 @@ export function createContextFactory(rpc: Rpc, capabilities: Capability[], plugi
       tools,
       state: stateFor(workspace),
       skills,
-      jobs,
+      jobs: jobsFor(workspace),
       web,
     }),
     async abortJobs(reason) {
@@ -229,6 +231,16 @@ export function createContextFactory(rpc: Rpc, capabilities: Capability[], plugi
         controller.abort(new Error(reason))
         return done
       })
+      if (settling.length === 0) return
+      await Promise.race([Promise.allSettled(settling), new Promise((resolve) => setTimeout(resolve, JOBS_GRACE_MS))])
+    },
+    async abortWorkspaceJobs(workspaceId, reason) {
+      const settling = [...running.values()]
+        .filter((entry) => entry.workspace === workspaceId)
+        .map(({ controller, done }) => {
+          controller.abort(new Error(reason))
+          return done
+        })
       if (settling.length === 0) return
       await Promise.race([Promise.allSettled(settling), new Promise((resolve) => setTimeout(resolve, JOBS_GRACE_MS))])
     },

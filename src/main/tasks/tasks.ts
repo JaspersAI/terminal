@@ -9,6 +9,7 @@ import {
   hasPendingBudgetTaskBefore,
   isBudgetPaused,
   isPending,
+  isRoomOrSqlWatch,
   isWakeLag,
   pauseTasksForDailyBudget,
   pruneFinished,
@@ -19,6 +20,7 @@ import {
   STARTUP_GRACE_MS,
   TASK_WATCH_COOLDOWN_MS,
   taskKindOf,
+  taskObserveOf,
   taskTargetRoomOf,
   TASKS_MAX,
   TIMER_MAX_MS,
@@ -46,6 +48,7 @@ import {
   type RoomSnapshotInput,
 } from '../../shared/tasks/watch'
 import { TASK_COMMANDS_MAX } from '../../shared/app/pro-mode'
+import { archivedRoomIdsSet, archivedStoreScope, archivedTaskIdsSet } from '../../shared/tabs/archive'
 import type { TaskAskResult, TaskRequest } from '../agent/orchestrator'
 import { addNotice, fileNotice } from '../app/notices'
 import { getState, subscribe, update } from '../state'
@@ -58,6 +61,7 @@ import {
   readWatch,
   recordTaskRun,
   saveTaskMemory,
+  syncArchivedStoreScope,
   taskUnreadCounts,
 } from '../data/store'
 
@@ -234,6 +238,14 @@ export function startTasks(next: SchedulerDeps): void {
     if (after.budgets.dailyTokens !== before.budgets.dailyTokens) {
       void reconcileBudgetChange()
     }
+    if (after.archivedWorkspaces !== before.archivedWorkspaces) {
+      syncTaskUnread()
+      void rebaselineWatchesForArchiveChange(
+        after.tasks,
+        before.archivedWorkspaces ?? [],
+        after.archivedWorkspaces ?? [],
+      )
+    }
     if (started && after.tasks !== before.tasks) arm()
   })
   startAfterGrace(STARTUP_GRACE_MS)
@@ -397,14 +409,62 @@ export function setTaskEnabled(id: string, enabled: boolean, at = now()): Task {
   return task
 }
 
-/** Syncs unread task run counts from SQLite into the state tree. */
+/** Syncs unread task run counts from SQLite into the state tree, hiding counts for archived tabs' tasks. */
 export function setTaskUnread(counts: Record<string, number>): void {
-  update((state) => ({ ...state, taskUnread: counts }))
+  update((state) => {
+    const archivedIds = archivedTaskIdsSet(state.archivedWorkspaces ?? [])
+    if (archivedIds.size === 0) return { ...state, taskUnread: counts }
+    const filtered: Record<string, number> = {}
+    for (const [id, n] of Object.entries(counts)) {
+      if (!archivedIds.has(id)) filtered[id] = n
+    }
+    return { ...state, taskUnread: filtered }
+  })
 }
 
 /** Reads initial unread task counts from SQLite at startup. */
 export function syncTaskUnread(): void {
   void taskUnreadCounts().then(setTaskUnread)
+}
+
+/**
+ * Re-baselines active room/SQL watch tasks silently after a tab is archived or restored so the
+ * visibility shift itself does not look like newly arrived data and trigger a false alert.
+ */
+async function rebaselineWatchesForArchiveChange(
+  tasks: readonly Task[],
+  prevArchived: readonly { id: string; roomIds?: string[]; taskIds: string[]; chats: string[] }[],
+  nextArchived: readonly { id: string; roomIds?: string[]; taskIds: string[]; chats: string[] }[],
+): Promise<void> {
+  const snapshot = deps?.snapshotObservation
+  if (!snapshot) return
+  const prevRooms = new Set(prevArchived.flatMap((w) => w.roomIds ?? []))
+  const nextRooms = new Set(nextArchived.flatMap((w) => w.roomIds ?? []))
+  const changedRooms = new Set<string>()
+  for (const r of prevRooms) if (!nextRooms.has(r)) changedRooms.add(r)
+  for (const r of nextRooms) if (!prevRooms.has(r)) changedRooms.add(r)
+
+  const affected = tasks.filter((task) => {
+    if (!task.enabled || task.running || !isRoomOrSqlWatch(task)) return false
+    if (task.watchSql?.trim()) return true
+    const observe = taskObserveOf(task)
+    if (observe.kind === 'all_rooms') return true
+    if (observe.kind === 'rooms') return observe.roomIds.some((id) => changedRooms.has(id))
+    return false
+  })
+  if (affected.length === 0) return
+
+  await syncArchivedStoreScope(archivedStoreScope(nextArchived))
+  for (const task of affected) {
+    try {
+      const existing = await readWatch(task.id)
+      if (!existing) continue
+      const fresh = await snapshot(task)
+      await commitWatch({ task: task.id, at: now(), text: serializeSnapshot(fresh.snapshot) })
+    } catch {
+      // Leave baseline untouched if a snapshot fails; next tick handles it normally.
+    }
+  }
 }
 
 /** Marks all runs of `id` up to now as read and updates the pushed unread counts. */
@@ -650,6 +710,18 @@ async function execute(task: Task, options?: { manual?: boolean }): Promise<void
     }
   } else {
     // Deterministic zero-token room / SQL watch: snapshot rooms + optional watchSql, diff against last committed baseline.
+    const observe = taskObserveOf(current)
+    const archivedRooms = archivedRoomIdsSet(getState().archivedWorkspaces ?? [])
+    if (
+      !manual &&
+      !current.watchSql?.trim() &&
+      observe.kind === 'rooms' &&
+      observe.roomIds.length > 0 &&
+      observe.roomIds.every((id) => archivedRooms.has(id))
+    ) {
+      await finishQuiet('skipped', 'Skipped: observed rooms are in an archived tab.')
+      return
+    }
     let pre: { snapshot: ObservationSnapshot; roomIds: string[] } = { snapshot: { rooms: {} }, roomIds: [] }
     try {
       pre = run.snapshotObservation ? await run.snapshotObservation(current) : pre

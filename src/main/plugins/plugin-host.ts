@@ -222,6 +222,19 @@ export async function stopAllHosts(reason: string): Promise<void> {
   await Promise.all([...hosts.keys()].map((id) => stopHost(id, reason)))
 }
 
+/** Aborts plugin background jobs started from `workspaceId` so an archived tab leaves no running jobs visible. */
+export async function abortWorkspaceJobs(workspaceId: string, reason: string): Promise<void> {
+  const active = [...hosts.values()].filter((host) => !host.stopping && host.jobs > 0)
+  if (active.length === 0) return
+  await Promise.all(
+    active.map((host) =>
+      host.rpc
+        .request('jobs.abortWorkspace', { workspaceId, reason }, AbortSignal.timeout(5_000))
+        .catch(() => undefined),
+    ),
+  )
+}
+
 /**
  * When a quit goes ahead (`before-quit`, not held back): the hosts may go before `will-quit` kills
  * them, with the app's own processes, and that exit is the quit's, not a crash to record or to show

@@ -13,6 +13,7 @@ import type { Handed } from '../../shared/agent/typed'
 import { closedLoop } from '../../shared/loops/closed'
 import { fullName, othersIn, parseRoomInput, replicaPromptInput, roomSharing } from '../../shared/collab/collab'
 import { loopChat, frameOf, gone, LOOP_ID, shut } from '../../shared/loops/loops'
+import { archivedChatsGone, archivedChatsSet } from '../../shared/tabs/archive'
 import type { Citation } from '../../shared/agent/citations'
 import type { Exchange } from '../../shared/agent/transcript'
 import { isSleepWakeError } from '../../shared/tasks/tasks'
@@ -406,9 +407,15 @@ export async function roomSaid(loopId: string, note: string, text: string): Prom
  */
 export function watchLoops(): void {
   subscribe((next, prev) => {
-    if (next.loops === prev.loops) return
-    const stopped = shut(prev.loops, next.loops)
-    const forgotten = gone(prev.loops, next.loops)
+    if (next.loops === prev.loops && next.archivedWorkspaces === prev.archivedWorkspaces) return
+    const stopped = next.loops === prev.loops ? [] : shut(prev.loops, next.loops)
+    const archivedKept = archivedChatsSet(next.archivedWorkspaces)
+    const forgottenActive = next.loops === prev.loops ? [] : gone(prev.loops, next.loops, archivedKept)
+    const forgottenArchived =
+      next.archivedWorkspaces === prev.archivedWorkspaces
+        ? []
+        : archivedChatsGone(prev.archivedWorkspaces, next.archivedWorkspaces, next.loops)
+    const forgotten = [...new Set([...forgottenActive, ...forgottenArchived])]
     if (stopped.length === 0 && forgotten.length === 0) return
     queueMicrotask(() => {
       for (const chat of new Set([...stopped, ...forgotten])) {

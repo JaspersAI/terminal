@@ -67,6 +67,7 @@ import { CollabError, type CollabApi, type WireCommand, type WireEvent, type Wir
 
 export interface CollabEngineState {
   workspaces: Workspace[]
+  archivedWorkspaces?: readonly { loopSeq?: number }[]
   currentWorkspaceId: string
   gridSize?: GridSize
   grids: Record<string, Record<number, Grid>>
@@ -871,7 +872,7 @@ export function createCollabEngine<S extends CollabEngineState>(deps: CollabEngi
           ...next,
           workspaces: [...next.workspaces, tab],
           grids: { ...next.grids, [tabId]: deps.emptyGrids(next) },
-          loops: { ...next.loops, [tabId]: { seq: globalSeq(next.loops), list: [] } },
+          loops: { ...next.loops, [tabId]: { seq: globalSeq(next.loops, next.archivedWorkspaces), list: [] } },
         }
       }
       if (mirror) {
@@ -898,7 +899,7 @@ export function createCollabEngine<S extends CollabEngineState>(deps: CollabEngi
       }
       for (const ref of structure.rooms) {
         const placed = withReplicaRoom(next.grids[tabId] ?? {}, next.loops[tabId] ?? NO_LOOPS, shareId, ref, {
-          minSeq: globalSeq(next.loops),
+          minSeq: globalSeq(next.loops, next.archivedWorkspaces),
           mirror,
           at,
           gridSize: next.gridSize,

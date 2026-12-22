@@ -7,6 +7,7 @@ import path from 'node:path'
 import {
   DEFAULT_SIZE,
   fitGridSize,
+  fitWorkspaceGrids,
   parseGridSize,
   readGridSize,
   sameGridSize,
@@ -29,6 +30,7 @@ import {
 import { unifyTabRooms } from '../shared/loops/closed'
 import { findProvider, signsIn } from '../shared/llm/providers'
 import type { Workspace, Budgets } from '../shared/state'
+import { readArchivedWorkspaces, type StoredArchivedWorkspace } from '../shared/tabs/archive'
 import { isTheme, type Theme } from '../shared/app/theme'
 import { EYE_OFF, readEye, type StoredEye } from '../shared/app/eye'
 import { SIGNED_OUT, loadTermsState, readStoredJaspers, type StoredJaspers } from '../shared/app/jaspers'
@@ -37,7 +39,7 @@ import { EMPTY_COLLAB } from '../shared/collab/collab'
 import { readAllowedApps } from '../shared/plugins/apps'
 import { readSourceApprovals, type SourceApproval } from '../shared/plugins/approvals'
 import { normalizeLoadedTask, type Task } from '../shared/tasks/tasks'
-import { checkWindows, MAIN_WINDOW, restoreStoredGrids } from '../shared/grid/windows'
+import { checkWindows, MAIN_WINDOW, restoreStoredGrids, withWindows } from '../shared/grid/windows'
 import bundledTerms from '../../build/license.txt?raw'
 import type { MainState, StoredOAuth, StoredProvider } from './state'
 
@@ -63,6 +65,7 @@ interface StateFile {
   voice: StoredProvider | null
   search?: StoredProvider | null
   workspaces: Workspace[]
+  archivedWorkspaces?: StoredArchivedWorkspace[]
   currentWorkspaceId: string
   /** The user's persistent grid size setting. Files from before it have none, and take their workspaces' size or 16 × 12. */
   gridSize?: GridSize
@@ -101,6 +104,8 @@ interface WorkspaceFile {
   loops: Loop[]
   loopSeq: number
   closedLoops: ClosedLoop[]
+  /** Tasks paused with this tab when it is archived in Settings > Archive. */
+  archivedTasks?: Task[]
 }
 
 /** <userData>/tasks.json: the tasks and the counter their ids come from. */
@@ -217,6 +222,10 @@ export function load(): MainState {
   const { grids, loops } = unified
   const tasksFile = readJson<Partial<TasksFile>>(tasksPath())
   const tasks = loadTasks(Array.isArray(tasksFile?.tasks) ? tasksFile.tasks : [], state.workspaces)
+  const archivedWorkspaces = readArchivedWorkspaces(
+    state.archivedWorkspaces,
+    new Set(state.workspaces.map((w) => w.id)),
+  )
   const eye = readEye(state.eye)
   // An install is told apart by an id made once. A file without one gets it now, and it is written with
   // the first change, as the workspace patches above are.
@@ -235,6 +244,7 @@ export function load(): MainState {
     voice: state.voice,
     search: state.search ?? null,
     workspaces: state.workspaces,
+    archivedWorkspaces,
     currentWorkspaceId: state.currentWorkspaceId,
     gridSize,
     grids,
@@ -314,7 +324,7 @@ function loadTasks(tasks: Task[], workspaces: Workspace[]): Task[] {
 }
 
 /** A workspace off disk: its grids (keyed by window from version 2, version 1 one grid, which is window 1's) and its loops, which a file before version 3 has none of, and one before version 5 none closed. Nothing on disk is an empty one. */
-function loadWorkspace(file: string): { grids: Record<number, Grid>; loops: Loops } {
+function loadWorkspace(file: string): { grids: Record<number, Grid>; loops: Loops; archivedTasks: Task[] } {
   const raw = readJson<{
     version?: number
     grid?: Grid
@@ -325,6 +335,7 @@ function loadWorkspace(file: string): { grids: Record<number, Grid>; loops: Loop
     flurbs?: unknown
     flurbSeq?: unknown
     closedFlurbs?: unknown
+    archivedTasks?: unknown
   }>(file)
   const stored: Record<number, Grid> = {}
   if (raw?.grids && typeof raw.grids === 'object') {
@@ -340,7 +351,47 @@ function loadWorkspace(file: string): { grids: Record<number, Grid>; loops: Loop
     raw?.loopSeq ?? raw?.flurbSeq,
     raw?.closedLoops ?? raw?.closedFlurbs,
   )
-  return { grids: stored, loops }
+  const archivedTasks = Array.isArray(raw?.archivedTasks) ? (raw.archivedTasks as Task[]) : []
+  return { grids: stored, loops, archivedTasks }
+}
+
+/**
+ * Persists an archived tab's latest grids, rooms, and paused tasks atomically to its workspace.json
+ * before it leaves active state, ensuring zero data loss even if archived right after an edit.
+ */
+export function writeArchivedWorkspace(
+  workspaceId: string,
+  grids: Record<number, Grid>,
+  loops: Loops,
+  archivedTasks: Task[],
+): void {
+  const file: WorkspaceFile = {
+    version: 5,
+    grids,
+    loops: loops.list,
+    loopSeq: loops.seq,
+    closedLoops: loops.closed ?? [],
+    ...(archivedTasks.length > 0 ? { archivedTasks } : {}),
+  }
+  writeJson(workspacePath(workspaceId), file)
+  dirtyWorkspaces.delete(workspaceId)
+  deletedWorkspaces.delete(workspaceId)
+}
+
+/**
+ * Loads an archived tab back off disk, fitting its grids to the current open windows and grid size
+ * and adopting any unframed tiles with the exact same pipeline used on app startup.
+ */
+export function readArchivedWorkspace(
+  workspaceId: string,
+  openWindows: number[],
+  gridSize: GridSize = DEFAULT_SIZE,
+): { grids: Record<number, Grid>; loops: Loops; tasks: Task[] } {
+  const stored = loadWorkspace(workspacePath(workspaceId))
+  const windowed = withWindows(stored.grids, openWindows, gridSize)
+  const fitted = fitWorkspaceGrids(windowed, gridSize)
+  const whole = adopt(fitted, stored.loops, seenInFile, Date.now())
+  return { grids: whole.grids, loops: whole.loops, tasks: stored.archivedTasks }
 }
 
 /** What a saved tile says of itself, for the loop made for it: what it showed, and its view's plugin. The registry is not up yet, so not its title. */
@@ -413,6 +464,7 @@ export function save(next: MainState, prev: MainState): void {
     next.voice !== prev.voice ||
     next.search !== prev.search ||
     next.workspaces !== prev.workspaces ||
+    next.archivedWorkspaces !== prev.archivedWorkspaces ||
     next.currentWorkspaceId !== prev.currentWorkspaceId ||
     gridSizeChanged ||
     next.windows !== prev.windows ||
@@ -434,13 +486,27 @@ export function save(next: MainState, prev: MainState): void {
     stateDirty = true
   }
   if (next.tasks !== prev.tasks || next.taskSeq !== prev.taskSeq) tasksDirty = true
+  const archivedIds = new Set(next.archivedWorkspaces.map((w) => w.id))
   for (const id of Object.keys(next.grids)) {
+    deletedWorkspaces.delete(id)
     if (next.grids[id] !== prev.grids[id] || next.loops[id] !== prev.loops[id]) dirtyWorkspaces.add(id)
   }
+  for (const id of archivedIds) deletedWorkspaces.delete(id)
   for (const id of Object.keys(prev.grids)) {
-    if (!Object.hasOwn(next.grids, id)) deletedWorkspaces.add(id)
+    if (!Object.hasOwn(next.grids, id) && !archivedIds.has(id)) deletedWorkspaces.add(id)
   }
-  if (next.jaspers !== prev.jaspers || next.oauth !== prev.oauth || gridSizeChanged || tabGridSizesChanged) {
+  for (const prevArchived of prev.archivedWorkspaces) {
+    if (!archivedIds.has(prevArchived.id) && !Object.hasOwn(next.grids, prevArchived.id)) {
+      deletedWorkspaces.add(prevArchived.id)
+    }
+  }
+  if (
+    next.jaspers !== prev.jaspers ||
+    next.oauth !== prev.oauth ||
+    gridSizeChanged ||
+    tabGridSizesChanged ||
+    next.archivedWorkspaces !== prev.archivedWorkspaces
+  ) {
     flush()
     return
   }
@@ -467,6 +533,7 @@ export function flush(): void {
       voice: latest.voice,
       search: latest.search,
       workspaces: latest.workspaces,
+      archivedWorkspaces: latest.archivedWorkspaces,
       currentWorkspaceId: latest.currentWorkspaceId,
       gridSize: latest.gridSize ?? DEFAULT_SIZE,
       windows: latest.windows,

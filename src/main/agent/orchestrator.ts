@@ -15,6 +15,7 @@ import { taskNote } from '../../shared/agent/transcript'
 import { EXCHANGES_MAX } from '../../shared/data/store'
 import { closedCallMessage, closedLoop } from '../../shared/loops/closed'
 import { addressed, LOOP_ID, loopName, NO_LOOPS } from '../../shared/loops/loops'
+import { archivedRoomIdsSet } from '../../shared/tabs/archive'
 import type { Turn } from '../../shared/llm/llm'
 import {
   TASK_EXCLUDED_TOOLS,
@@ -252,7 +253,7 @@ export function runTask(task: TaskRequest): Promise<TaskAskResult> {
       const loops = targetTabId ? (state.loops[targetTabId] ?? NO_LOOPS) : NO_LOOPS
       targetLoop = loops.list.find((one) => one.id === targetRoomId)
       if (!targetLoop) {
-        if (closedLoop(loops, targetRoomId)) {
+        if (closedLoop(loops, targetRoomId) || archivedRoomIdsSet(state.archivedWorkspaces ?? []).has(targetRoomId)) {
           return {
             text: '',
             inRoom: false,

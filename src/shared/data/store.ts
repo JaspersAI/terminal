@@ -40,6 +40,15 @@ export interface StoreStats {
   /** When the oldest run was fetched, or null in an empty store. */
   oldest: number | null
   sources: string[]
+  /** Distinct sources present in non-archived workspaces, for the agent's prompt. */
+  activeSources?: string[]
+}
+
+/** Archived tabs' ids, paused task ids, and room chat keys hidden from the agent's store queries. */
+export interface ArchivedStoreScope {
+  workspaces: string[]
+  taskIds: string[]
+  chats: string[]
 }
 
 export const QUERY_LIMIT_DEFAULT = 500
@@ -70,7 +79,35 @@ export function checkQuery(sql: string): string | null {
   if (!trimmed) return 'Write a SELECT.'
   if (!/^(select|with)\b/i.test(trimmed)) return 'Only SELECT (or WITH … SELECT) can be run here.'
   if (hasStatementBreak(trimmed)) return 'One statement at a time.'
+  if (hasSchemaQualifier(trimmed)) return 'Query tables directly without main. or temp. schema qualifiers.'
   return null
+}
+
+/** Whether the statement qualifies a table with `main.` or `temp.` (plain, quoted, backticked, or bracketed) outside string literals and comments. */
+function hasSchemaQualifier(sql: string): boolean {
+  let plain = ''
+  let inSingle = false
+  for (let i = 0; i < sql.length; i++) {
+    const char = sql[i]!
+    if (inSingle) {
+      if (char === "'" && sql[i + 1] === "'") i++
+      else if (char === "'") inSingle = false
+      continue
+    }
+    if (char === "'") {
+      inSingle = true
+      plain += ' '
+    } else if (char === '-' && sql[i + 1] === '-') {
+      i = lineEnd(sql, i)
+      plain += ' '
+    } else if (char === '/' && sql[i + 1] === '*') {
+      i = blockEnd(sql, i)
+      plain += ' '
+    } else {
+      plain += char
+    }
+  }
+  return /(?:^|[^A-Za-z0-9_])(?:"main"|`main`|\[main\]|main|"temp"|`temp`|\[temp\]|temp)\s*\./i.test(plain)
 }
 
 /** A `;` outside a string or a comment ends a statement, and a second one is not ours to run. */

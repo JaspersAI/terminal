@@ -1,7 +1,7 @@
 import { openStore, type Observation, type Store, type UsageRecord } from './db.ts'
 import { createRpc } from '../shared/rpc.ts'
 import type { Exchange } from '../shared/agent/transcript.ts'
-import type { QueryRequest, RunRecord } from '../shared/data/store.ts'
+import type { ArchivedStoreScope, QueryRequest, RunRecord } from '../shared/data/store.ts'
 import type { NewTaskRun, TaskMemoryState, TaskRunQuery } from '../shared/tasks/runs.ts'
 
 // The store's process. It is the wire and nothing else: main says where the file is, and every
@@ -31,9 +31,16 @@ const rpc = createRpc({
 })
 
 rpc.handle('init', (params) => {
-  const { file } = params as { file: string }
+  const { file, archived } = params as { file: string; archived?: ArchivedStoreScope }
   store = openStore(file)
+  if (archived) store.setArchivedScope(archived)
   return store.stats()
+})
+
+rpc.handle('archive.set', (params) => open().setArchivedScope(params as ArchivedStoreScope))
+rpc.handle('workspace.forgetRuns', (params) => {
+  open().forgetWorkspaceRuns((params as { workspaceId: string }).workspaceId)
+  return null
 })
 
 rpc.handle('record', (params) => open().record(params as RunRecord))

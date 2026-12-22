@@ -4,6 +4,7 @@ import { dispatch, useAppState } from '../../lib/state'
 import { requestLeave } from './leave-guard'
 import { AboutPane } from './AboutPane'
 import { AppearancePane } from './AppearancePane'
+import { ArchivePane } from './ArchivePane'
 import { ConnectionsPane } from './ConnectionsPane'
 import { DataPane } from './DataPane'
 import { EyePane } from './EyePane'
@@ -26,6 +27,7 @@ const PANES: { id: Pane; label: string; icon: () => ReactElement }[] = [
   { id: 'memory', label: 'Memory', icon: MemoryIcon },
   { id: 'tasks', label: 'Tasks', icon: ClockIcon },
   { id: 'data', label: 'Data', icon: DataIcon },
+  { id: 'archive', label: 'Archive', icon: ArchiveIcon },
   { id: 'appearance', label: 'Appearance', icon: AppearanceIcon },
   { id: 'pro', label: 'Pro mode', icon: TerminalIcon },
   { id: 'eye', label: 'Eye', icon: EyeIcon },
@@ -154,6 +156,7 @@ export function Settings({ asked, onClose, onViewLoops }: Props): ReactElement {
           {pane === 'llm' ||
           pane === 'team' ||
           pane === 'data' ||
+          pane === 'archive' ||
           pane === 'appearance' ||
           pane === 'pro' ||
           pane === 'eye' ||
@@ -166,6 +169,8 @@ export function Settings({ asked, onClose, onViewLoops }: Props): ReactElement {
                 <TeamPane onClose={() => requestLeave(onClose)} />
               ) : pane === 'data' ? (
                 <DataPane />
+              ) : pane === 'archive' ? (
+                <ArchivePane />
               ) : pane === 'pro' ? (
                 <ProModePane />
               ) : pane === 'eye' ? (
@@ -341,6 +346,15 @@ function PlugIcon(): ReactElement {
   return (
     <svg viewBox="0 0 16 16" fill="none" aria-hidden className="h-4 w-4 stroke-current stroke-[1.25]">
       <path d="M6 1.5V5M10 1.5V5M4 5h8v3.5L10 11H6L4 8.5zM8 11v3.5" />
+    </svg>
+  )
+}
+
+/** A box with a lid and handle slot: tabs archived away to bring back later. */
+function ArchiveIcon(): ReactElement {
+  return (
+    <svg viewBox="0 0 16 16" fill="none" aria-hidden className="h-4 w-4 stroke-current stroke-[1.25]">
+      <path d="M2 3h12v3H2zM3 6v7.5h10V6M6.5 9h3" />
     </svg>
   )
 }

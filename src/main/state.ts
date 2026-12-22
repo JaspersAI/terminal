@@ -4,6 +4,7 @@ import type { Loops } from '../shared/loops/loops'
 import type {
   Memory,
   AppState,
+  ArchivedWorkspace,
   BackgroundInfo,
   ConnectionInfo,
   Notice,
@@ -17,6 +18,7 @@ import type {
   Question,
   Welcome,
 } from '../shared/state'
+import { toPublicArchivedWorkspace, type StoredArchivedWorkspace } from '../shared/tabs/archive'
 import type { UpdateInfo } from '../shared/app/updates'
 import type { Task } from '../shared/tasks/tasks'
 import type { Theme } from '../shared/app/theme'
@@ -53,6 +55,8 @@ export interface MainState {
   search: StoredProvider | null
   /** Never empty. */
   workspaces: Workspace[]
+  /** Tabs shelved in Settings > Archive, newest archived first. */
+  archivedWorkspaces: StoredArchivedWorkspace[]
   /** Always the id of one of `workspaces`. */
   currentWorkspaceId: string
   /** The user's persistent grid size setting, stored in state.json and applied across tabs and restarts. */
@@ -199,6 +203,7 @@ const publicLoopsCache = new WeakMap<
 >()
 const publicClosedListCache = new WeakMap<Loops, AppState['closedLoops'][string]>()
 const publicMemoriesCache = new WeakMap<MainState['memories'], AppState['memories']>()
+const publicArchivedCache = new WeakMap<MainState['archivedWorkspaces'], ArchivedWorkspace[]>()
 
 function stripProvider(p: StoredProvider | null): AppState['llm'] {
   if (!p) return null
@@ -248,6 +253,15 @@ function publicMemoriesOf(memories: MainState['memories']): AppState['memories']
   return cached
 }
 
+function publicArchivedOf(archived: MainState['archivedWorkspaces']): ArchivedWorkspace[] {
+  let cached = publicArchivedCache.get(archived)
+  if (!cached) {
+    cached = archived.map(toPublicArchivedWorkspace)
+    publicArchivedCache.set(archived, cached)
+  }
+  return cached
+}
+
 /** The tree as the renderer sees it: each token reduced to whether one is saved, secrets left behind. */
 export function toPublic(state: MainState): AppState {
   const existing = publicStateCache.get(state)
@@ -261,6 +275,7 @@ export function toPublic(state: MainState): AppState {
     voice: stripProvider(state.voice),
     search: stripProvider(state.search),
     workspaces: state.workspaces,
+    archivedWorkspaces: publicArchivedOf(state.archivedWorkspaces),
     currentWorkspaceId: state.currentWorkspaceId,
     ...(state.gridSize ? { gridSize: state.gridSize } : {}),
     grids: state.grids,
