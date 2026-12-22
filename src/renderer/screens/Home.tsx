@@ -1,11 +1,9 @@
 import { useEffect, useState, type ReactElement } from 'react'
 import { isSettingsPane, type SettingsPane } from '../../shared/agent/settings'
 import { needsJaspersSignIn } from '../../shared/app/jaspers'
-import { MAIN_WINDOW } from '../../shared/grid/windows'
 import { LoopsDialog } from '../components/settings/LoopsDialog'
 import { Settings } from '../components/settings/Settings'
 import { TasksDialog } from '../components/settings/TasksDialog'
-import { EyePrompt } from '../components/workspace/EyePrompt'
 import { SignInPrompt } from '../components/workspace/SignInPrompt'
 import { Workspace } from '../components/workspace/Workspace'
 import { errorMessage } from '../lib/errors'
@@ -65,19 +63,13 @@ export function Home({ welcome }: Props): ReactElement {
       wasSignedIn,
     }),
   )
-  const askEye = useAppState(
-    (s) => window.app.windowNumber === MAIN_WINDOW && s.termsAccepted && !askSignIn && !s.eye.asked,
-  )
   useEffect(() => {
-    if (!welcome || !termsAccepted || askSignIn || askEye) return
+    if (!welcome || !termsAccepted || askSignIn) return
     window.app.agent.welcome().catch((err: unknown) => console.error('[welcome]', errorMessage(err)))
-  }, [welcome, termsAccepted, askSignIn, askEye])
+  }, [welcome, termsAccepted, askSignIn])
   return (
     <>
-      <div
-        inert={!termsAccepted || settings !== null || loops || tasksOpen || askSignIn || askEye}
-        className="contents"
-      >
+      <div inert={!termsAccepted || settings !== null || loops || tasksOpen || askSignIn} className="contents">
         <Workspace
           onOpenRooms={() => {
             setTasksOpen(false)
@@ -112,7 +104,6 @@ export function Home({ welcome }: Props): ReactElement {
           }}
         />
       )}
-      {!settings && !loops && !tasksOpen && askEye && <EyePrompt />}
     </>
   )
 }
