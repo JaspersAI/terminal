@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { checkQuery } from '../data/store.ts'
 import { CHAT_VIEW, EMPTY_GRID, type Grid } from '../grid/grid.ts'
 import { globalSeq } from '../loops/closed.ts'
 import { gone, type Loops } from '../loops/loops.ts'
@@ -8,6 +9,8 @@ import type { Task } from '../tasks/tasks.ts'
 import {
   archivedChatsGone,
   archivedChatsSet,
+  archivedStoreScope,
+  archivedTaskIdsSet,
   canArchiveTab,
   filterArchivedWorkspaces,
   formatArchiveSummary,
@@ -241,4 +244,20 @@ test('filterArchivedWorkspaces and formatArchiveSummary format Archive pane list
   )
   assert.equal(formatArchiveSummary(items[0]!), '2 rooms · 1 saved room · 3 views · 1 task')
   assert.equal(formatArchiveSummary(items[1]!), 'Empty tab')
+})
+
+test('archivedStoreScope and checkQuery isolate archived tabs data, tasks, and chats from agent queries', () => {
+  const archived = [
+    { id: 'ws-2', taskIds: ['t2', 't3'], chats: ['ws-2/f2', 'ws-old/f5'] },
+    { id: 'ws-3', taskIds: ['t3', 't4'], chats: ['ws-3/f6'] },
+  ]
+  assert.deepEqual([...archivedTaskIdsSet(archived)], ['t2', 't3', 't4'])
+  assert.deepEqual(archivedStoreScope(archived), {
+    workspaces: ['ws-2', 'ws-3'],
+    taskIds: ['t2', 't3', 't4'],
+    chats: ['ws-2/f2', 'ws-old/f5', 'ws-3/f6'],
+  })
+  assert.equal(checkQuery("select * from runs where text = 'main.runs'"), null)
+  assert.match(checkQuery('select * from main.runs')!, /schema qualifiers/i)
+  assert.match(checkQuery('select * from TEMP._archived_workspaces')!, /schema qualifiers/i)
 })

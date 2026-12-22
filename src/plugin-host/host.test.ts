@@ -239,6 +239,21 @@ test('shutdown aborts every job with its reason and answers once they have settl
   ])
 })
 
+test('jobs.abortWorkspace aborts only jobs started from the archived workspace', async () => {
+  const { main } = start()
+  const heard: unknown[] = []
+  const changes: unknown[] = []
+  main.onNotification('live.set', (params) => void heard.push(params))
+  main.onNotification('jobs.changed', (params) => void changes.push(params))
+  await main.request('init', { id: 'worker', code: JOBS, capabilities: [] })
+  await main.request('source.run', { name: 'work', args: { key: 'job-ws1' }, workspaceId: 'ws-1' })
+  await main.request('source.run', { name: 'work', args: { key: 'job-ws2' }, workspaceId: 'ws-2' })
+  await main.request('jobs.abortWorkspace', { workspaceId: 'ws-2', reason: 'Tab archived.' })
+  assert.deepEqual(heard, [{ key: 'stopped/job-ws2', value: { reason: 'Tab archived.' } }])
+  assert.deepEqual(changes.at(-1), { running: ['job-ws1'] })
+  await main.request('shutdown', { reason: 'done' })
+})
+
 test('plugin code has timers and the other web built-ins, and no Node', async () => {
   const code = `
 const { definePlugin, defineSource } = require('@jaspers-ai/sdk')

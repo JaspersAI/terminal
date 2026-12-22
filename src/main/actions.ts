@@ -75,7 +75,7 @@ import { createQuestions, type Asking } from './agent/utils/questions'
 import { knownSecrets } from './agent/utils/settings'
 import { readProMode } from '../shared/app/pro-mode'
 import { addNotice, setUnread } from './app/notices'
-import { forgetTaskData, markRead } from './data/store'
+import { forgetTaskData, forgetWorkspaceRuns, markRead } from './data/store'
 import { parseClockRule } from '../shared/tasks/clock-rule'
 import {
   findProvider,
@@ -150,6 +150,7 @@ import { allowApps } from './plugins/app-consent'
 import { removeSourceApproval } from './plugins/approvals'
 import { authorizePluginSecret, clearPluginSecret } from './plugins/secret-oauth-service'
 import { getLive } from './plugins/live'
+import { abortWorkspaceJobs } from './plugins/plugin-host'
 import { getView } from './plugins/registry'
 import { RESEARCH_PLUGIN, researchLiveText, researchRoomOf } from '../shared/plugins/live'
 import { readArchivedWorkspace, writeArchivedWorkspace } from './persist'
@@ -992,6 +993,7 @@ export function archiveWorkspace(id: string): void {
     if (room.shareId && !room.replica) shareIds.add(room.shareId)
   }
   for (const shareId of shareIds) void stopSharing(shareId).catch(() => undefined)
+  void abortWorkspaceJobs(id, 'Tab archived.').catch(() => undefined)
   update((state) => {
     const check = canArchiveTab(state.workspaces, id)
     if (check) throw new Error(check)
@@ -1013,6 +1015,18 @@ export function archiveWorkspace(id: string): void {
     const archivedWorkspaces = [summary, ...state.archivedWorkspaces.filter((w) => w.id !== id)]
     const secretRequests = state.secretRequests.filter((one) => one.place?.workspaceId !== id)
     const welcome = state.welcome?.workspaceId === id ? null : state.welcome
+    let taskUnread = state.taskUnread
+    if (tabTasks.length > 0 && Object.keys(state.taskUnread).length > 0) {
+      const nextUnread = { ...state.taskUnread }
+      let unreadChanged = false
+      for (const task of tabTasks) {
+        if (task.id in nextUnread) {
+          delete nextUnread[task.id]
+          unreadChanged = true
+        }
+      }
+      if (unreadChanged) taskUnread = nextUnread
+    }
     return {
       ...state,
       workspaces,
@@ -1021,6 +1035,7 @@ export function archiveWorkspace(id: string): void {
       grids,
       loops,
       tasks: remainingTasks,
+      taskUnread,
       secretRequests,
       welcome,
     }
@@ -1080,6 +1095,7 @@ export function deleteArchivedWorkspace(id: string): void {
     }
   })
   for (const taskId of taskIdsToForget) void forgetTaskData(taskId)
+  void forgetWorkspaceRuns(id)
 }
 
 /**

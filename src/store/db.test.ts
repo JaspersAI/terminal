@@ -935,3 +935,118 @@ test('a v8 store migrates cleanly to v9 with task_runs and task_state tables', (
   assert.equal(migrated.taskRuns({ taskId: 't9' }).length, 1)
   migrated.close()
 })
+
+test('setArchivedScope hides archived tab runs, rows, docs, task runs, task memory, threads, exchanges, and sources until restored, and forgetWorkspaceRuns purges them', () => {
+  const { store: db } = store()
+  db.record(
+    run({
+      source: 'yfinance/quote',
+      args: '{"symbol":"AAPL"}',
+      argsHash: 'h-aapl',
+      workspace: 'ws-1',
+      rows: [{ symbol: 'AAPL', price: 210 }],
+      text: 'Apple active earnings memo',
+    }),
+  )
+  db.record(
+    run({
+      source: 'sec/filing',
+      args: '{"symbol":"MSFT"}',
+      argsHash: 'h-msft',
+      workspace: 'ws-2',
+      rows: [{ symbol: 'MSFT', price: 420 }],
+      text: 'Archived secret macro memo',
+    }),
+  )
+  db.recordTaskRun({
+    taskId: 't1',
+    at: 1000,
+    ms: 50,
+    ok: true,
+    status: 'ok',
+    changed: true,
+    observedRooms: ['f1'],
+    result: 'Active task update',
+    inputTokens: 100,
+    outputTokens: 20,
+  })
+  db.recordTaskRun({
+    taskId: 't2',
+    at: 2000,
+    ms: 50,
+    ok: true,
+    status: 'ok',
+    changed: true,
+    observedRooms: ['f2'],
+    result: 'Archived task update',
+    inputTokens: 100,
+    outputTokens: 20,
+  })
+  db.saveTaskState({ taskId: 't2', updatedAt: 2000, note: 'Archived working memory' })
+  db.commitWatch({ task: 't2', at: 2000, text: 'archived watch baseline' })
+  db.saveThread('ws-1/f1', { at: 1000, model: 'm', turns: '[{"role":"user","text":"active"}]' })
+  db.saveThread('ws-2/f2', { at: 2000, model: 'm', turns: '[{"role":"user","text":"archived"}]' })
+  db.fileExchange('ws-1/f1', 1000, { question: 'active q', answer: 'active a' })
+  db.fileExchange('ws-2/f2', 2000, { question: 'archived q', answer: 'archived a' })
+
+  // Archive ws-2: its runs, run_rows, docs, tasks, threads, exchanges, unread counts, and sources are all hidden.
+  const activeSources = db.setArchivedScope({ workspaces: ['ws-2'], taskIds: ['t2'], chats: ['ws-2/f2'] })
+  assert.deepEqual(activeSources, ['yfinance/quote'])
+  assert.deepEqual(db.stats().activeSources, ['yfinance/quote'])
+
+  assert.equal(db.query({ sql: 'select count(*) from runs' }).rows[0]![0], 1)
+  assert.equal(db.query({ sql: 'select count(*) from run_rows' }).rows[0]![0], 1)
+  assert.equal(db.query({ sql: "select count(*) from docs where docs match 'secret'" }).rows[0]![0], 0)
+  assert.equal(db.query({ sql: "select count(*) from docs where docs match 'Apple'" }).rows[0]![0], 1)
+  assert.equal(db.query({ sql: 'select count(*) from task_runs' }).rows[0]![0], 1)
+  assert.equal(db.query({ sql: 'select count(*) from task_state' }).rows[0]![0], 0)
+  assert.equal(db.query({ sql: 'select count(*) from watched' }).rows[0]![0], 0)
+  assert.equal(db.query({ sql: 'select count(*) from threads' }).rows[0]![0], 1)
+  assert.equal(db.query({ sql: 'select count(*) from exchanges' }).rows[0]![0], 1)
+
+  assert.deepEqual(
+    db.taskRuns().map((r) => r.taskId),
+    ['t1'],
+  )
+  assert.deepEqual(db.taskRuns({ taskId: 't2' }), [])
+  assert.equal(db.getTaskState('t2'), null)
+  assert.deepEqual(db.taskUnreadCounts(), { t1: 1 })
+
+  // Explicit main. / temp. schema qualifiers are rejected so agents cannot bypass archive views.
+  assert.throws(() => db.query({ sql: 'select * from main.runs' }), /schema qualifiers/i)
+  assert.throws(() => db.query({ sql: 'select * from temp._archived_workspaces' }), /schema qualifiers/i)
+
+  // New runs recorded on active tabs while another tab is archived become searchable in docs immediately.
+  db.record(
+    run({
+      source: 'yfinance/quote',
+      args: '{"symbol":"NVDA"}',
+      argsHash: 'h-nvda',
+      workspace: 'ws-1',
+      rows: null,
+      text: 'Nvidia fresh active note',
+    }),
+  )
+  assert.equal(db.query({ sql: "select count(*) from docs where docs match 'Nvidia'" }).rows[0]![0], 1)
+  assert.equal(db.query({ sql: "select count(*) from docs where docs match 'secret'" }).rows[0]![0], 0)
+
+  // Restore ws-2: everything comes back intact.
+  const restoredSources = db.setArchivedScope({ workspaces: [], taskIds: [], chats: [] })
+  assert.deepEqual(restoredSources, ['sec/filing', 'yfinance/quote'])
+  assert.equal(db.query({ sql: 'select count(*) from runs' }).rows[0]![0], 3)
+  assert.equal(db.query({ sql: "select count(*) from docs where docs match 'secret'" }).rows[0]![0], 1)
+  assert.deepEqual(
+    db.taskRuns().map((r) => r.taskId),
+    ['t2', 't1'],
+  )
+  assert.equal(db.getTaskState('t2')?.note, 'Archived working memory')
+  assert.deepEqual(db.taskUnreadCounts(), { t1: 1, t2: 1 })
+
+  // Permanent deletion of ws-2 purges ws-2 runs, cascaded rows, and docs while leaving ws-1 intact.
+  db.forgetWorkspaceRuns('ws-2')
+  assert.equal(db.query({ sql: 'select count(*) from runs' }).rows[0]![0], 2)
+  assert.equal(db.query({ sql: 'select count(*) from run_rows' }).rows[0]![0], 1)
+  assert.equal(db.query({ sql: "select count(*) from docs where docs match 'secret'" }).rows[0]![0], 0)
+  assert.equal(db.query({ sql: "select count(*) from docs where docs match 'Apple'" }).rows[0]![0], 1)
+  db.close()
+})

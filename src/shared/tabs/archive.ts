@@ -2,6 +2,7 @@
 // Keep this file free of Node and DOM imports.
 
 import { CHAT_VIEW, type Grid } from '../grid/grid.ts'
+import type { ArchivedStoreScope } from '../data/store.ts'
 import { MAIN_WINDOW } from '../grid/windows.ts'
 import { loopChat, loopNumber, type Loops } from '../loops/loops.ts'
 import { WORKSPACE_NAME_MAX, type ArchivedWorkspace, type Workspace } from '../state.ts'
@@ -179,6 +180,30 @@ export function archivedChatsSet(archived: readonly Pick<StoredArchivedWorkspace
     for (const chat of tab.chats) chats.add(chat)
   }
   return chats
+}
+
+/** Union of all paused task ids currently held inside archived tabs. */
+export function archivedTaskIdsSet(archived: readonly Pick<StoredArchivedWorkspace, 'taskIds'>[]): Set<string> {
+  const ids = new Set<string>()
+  for (const tab of archived) {
+    for (const id of tab.taskIds) ids.add(id)
+  }
+  return ids
+}
+
+/** Builds the SQLite archive visibility scope for hiding archived tabs' data, jobs, and chats from agents. */
+export function archivedStoreScope(
+  archived: readonly Pick<StoredArchivedWorkspace, 'id' | 'taskIds' | 'chats'>[],
+): ArchivedStoreScope {
+  const workspaces = new Set<string>()
+  const taskIds = new Set<string>()
+  const chats = new Set<string>()
+  for (const tab of archived) {
+    workspaces.add(tab.id)
+    for (const id of tab.taskIds) taskIds.add(id)
+    for (const chat of tab.chats) chats.add(chat)
+  }
+  return { workspaces: [...workspaces], taskIds: [...taskIds], chats: [...chats] }
 }
 
 /**

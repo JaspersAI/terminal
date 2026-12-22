@@ -54,6 +54,13 @@ export function createHost(rpc: Rpc, deps: HostDeps): void {
     )
   })
 
+  rpc.handle('jobs.abortWorkspace', async (params) => {
+    const { workspaceId, reason } = (params ?? {}) as { workspaceId?: unknown; reason?: unknown }
+    if (typeof workspaceId !== 'string' || !workspaceId) return null
+    await loaded?.contexts.abortWorkspaceJobs(workspaceId, typeof reason === 'string' ? reason : 'tab archived')
+    return null
+  })
+
   rpc.handle('shutdown', async (params) => {
     const { reason } = (params ?? {}) as { reason?: string }
     // Jobs save what they have when aborted; the answer waits for that, then the process goes.

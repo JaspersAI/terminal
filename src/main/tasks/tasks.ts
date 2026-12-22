@@ -46,6 +46,7 @@ import {
   type RoomSnapshotInput,
 } from '../../shared/tasks/watch'
 import { TASK_COMMANDS_MAX } from '../../shared/app/pro-mode'
+import { archivedTaskIdsSet } from '../../shared/tabs/archive'
 import type { TaskAskResult, TaskRequest } from '../agent/orchestrator'
 import { addNotice, fileNotice } from '../app/notices'
 import { getState, subscribe, update } from '../state'
@@ -234,6 +235,9 @@ export function startTasks(next: SchedulerDeps): void {
     if (after.budgets.dailyTokens !== before.budgets.dailyTokens) {
       void reconcileBudgetChange()
     }
+    if (after.archivedWorkspaces !== before.archivedWorkspaces) {
+      syncTaskUnread()
+    }
     if (started && after.tasks !== before.tasks) arm()
   })
   startAfterGrace(STARTUP_GRACE_MS)
@@ -397,9 +401,17 @@ export function setTaskEnabled(id: string, enabled: boolean, at = now()): Task {
   return task
 }
 
-/** Syncs unread task run counts from SQLite into the state tree. */
+/** Syncs unread task run counts from SQLite into the state tree, hiding counts for archived tabs' tasks. */
 export function setTaskUnread(counts: Record<string, number>): void {
-  update((state) => ({ ...state, taskUnread: counts }))
+  update((state) => {
+    const archivedIds = archivedTaskIdsSet(state.archivedWorkspaces ?? [])
+    if (archivedIds.size === 0) return { ...state, taskUnread: counts }
+    const filtered: Record<string, number> = {}
+    for (const [id, n] of Object.entries(counts)) {
+      if (!archivedIds.has(id)) filtered[id] = n
+    }
+    return { ...state, taskUnread: filtered }
+  })
 }
 
 /** Reads initial unread task counts from SQLite at startup. */

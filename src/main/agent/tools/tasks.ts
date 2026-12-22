@@ -1,6 +1,7 @@
 import { JASPERS } from '../../../shared/llm/providers'
 import { isModelClass, isRoutingEffort } from '../../../shared/agent/model'
 import { roomSharing } from '../../../shared/collab/collab'
+import { archivedTaskIdsSet } from '../../../shared/tabs/archive'
 import { canAccessTask, resolveScheduledTaskRoom, resolveUpdatedTaskRoom } from '../../../shared/loops/closed'
 import { findAnyRoom, loopName } from '../../../shared/loops/loops'
 import { parseSlash, skillUsable } from '../../../shared/skills/skills'
@@ -414,14 +415,19 @@ const TOOLS: Tool[] = [
     },
     async run(input) {
       const taskId = given(input.taskId) ? asTaskId(input.taskId) : undefined
+      const archivedIds = archivedTaskIdsSet(getState().archivedWorkspaces ?? [])
+      if (taskId && archivedIds.has(taskId)) {
+        throw new Error(`Unknown task ${taskId}.`)
+      }
       const limit =
         typeof input.limit === 'number' && Number.isInteger(input.limit) ? Math.max(1, Math.min(input.limit, 50)) : 10
-      const runs = await readTaskRuns({
+      const rawRuns = await readTaskRuns({
         ...(taskId ? { taskId } : {}),
         limit,
         includeUnchanged: input.includeUnchanged === true,
         onlyFailures: input.onlyFailures === true,
       })
+      const runs = archivedIds.size > 0 ? rawRuns.filter((one) => !archivedIds.has(one.taskId)) : rawRuns
       const memory = taskId ? await getTaskMemory(taskId) : null
       const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone
       return JSON.stringify({

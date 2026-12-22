@@ -1,8 +1,10 @@
 import path from 'node:path'
 import { app, BrowserWindow, utilityProcess, type UtilityProcess } from 'electron'
 import { jaspersHome } from '../home'
+import { getState, subscribe } from '../state'
 import { createRpc, type Rpc } from '../../shared/rpc'
-import type { QueryRequest, QueryResult, RunRecord, StoreStats } from '../../shared/data/store'
+import type { ArchivedStoreScope, QueryRequest, QueryResult, RunRecord, StoreStats } from '../../shared/data/store'
+import { archivedStoreScope } from '../../shared/tabs/archive'
 import { dayOf, type Spent } from '../../shared/agent/budget'
 import type { Exchange } from '../../shared/agent/transcript'
 import type { NewTaskRun, StoredTaskRun, TaskMemoryState, TaskRunQuery } from '../../shared/tasks/runs'
@@ -30,10 +32,40 @@ interface Live {
 }
 
 let live: Live | null = null
-/** Every source the store has been handed here, so a tool description can name them without a query. */
+/** Every source the store holds runs of across active (non-archived) tabs, so a tool description can name them without a query. */
 const seen = new Set<string>()
 let startedAt = 0
 let stopping = false
+let stopArchiveWatch: (() => void) | null = null
+
+function currentArchivedScope(): ArchivedStoreScope {
+  try {
+    return archivedStoreScope(getState().archivedWorkspaces ?? [])
+  } catch {
+    return { workspaces: [], taskIds: [], chats: [] }
+  }
+}
+
+function replaceSeenSources(sources: readonly string[]): void {
+  seen.clear()
+  for (const source of sources) seen.add(source)
+}
+
+/** Syncs the active archived-tab scope into the SQLite store process so archived data/jobs stay hidden from agents. */
+export async function syncArchivedStoreScope(scope: ArchivedStoreScope = currentArchivedScope()): Promise<void> {
+  if (!live) return
+  try {
+    const current = live
+    const sig = timeout(RECORD_TIMEOUT_MS)
+    const activeSources = (await current.queue.foreground(
+      () => current.rpc.request('archive.set', scope, sig),
+      sig,
+    )) as string[]
+    if (Array.isArray(activeSources)) replaceSeenSources(activeSources)
+  } catch (error) {
+    console.warn(`[store] archive.set: ${message(error)}`)
+  }
+}
 
 export function storeFile(): string {
   return path.join(jaspersHome(), 'data', 'jaspers.db')
@@ -65,10 +97,10 @@ export function startStore(): void {
 
   const file = storeFile()
   const ready = rpc
-    .request('init', { file })
+    .request('init', { file, archived: currentArchivedScope() })
     .then((stats) => {
-      const { runs, bytes, sources } = stats as StoreStats
-      for (const source of sources) seen.add(source)
+      const { runs, bytes, sources, activeSources } = stats as StoreStats
+      replaceSeenSources(activeSources ?? sources)
       console.log(`[store] open ${file}: ${runs} runs, ${Math.round(bytes / 1024)} KB`)
     })
     .catch((error: unknown) => {
@@ -99,6 +131,13 @@ export function startStore(): void {
   })
 
   live = { child, rpc, ready, queue }
+  if (!stopArchiveWatch) {
+    stopArchiveWatch = subscribe((next, prev) => {
+      if (next.archivedWorkspaces !== prev.archivedWorkspaces) {
+        void syncArchivedStoreScope(archivedStoreScope(next.archivedWorkspaces ?? []))
+      }
+    })
+  }
 }
 
 /**
@@ -106,7 +145,10 @@ export function startStore(): void {
  * and a store that is down loses the record rather than the answer.
  */
 export function record(run: RunRecord): void {
-  seen.add(run.source)
+  const archived = currentArchivedScope()
+  if (run.workspace === null || !archived.workspaces.includes(run.workspace)) {
+    seen.add(run.source)
+  }
   if (!live) startStore()
   live?.queue.enqueueRecord(run)
 }
@@ -319,6 +361,20 @@ export function forgetTaskData(taskId: string): Promise<void> {
       .foreground(() => current.rpc.request('task.forget', { taskId }, sig), sig)
       .then(() => undefined)
       .catch((error: unknown) => console.warn(`[store] forgetTask ${taskId}: ${message(error)}`))
+  } catch {
+    return Promise.resolve()
+  }
+}
+
+/** Deletes all stored source runs (and cascaded rows / docs) for a permanently deleted archived tab. */
+export function forgetWorkspaceRuns(workspaceId: string): Promise<void> {
+  try {
+    const current = running()
+    const sig = timeout(RECORD_TIMEOUT_MS)
+    return current.queue
+      .foreground(() => current.rpc.request('workspace.forgetRuns', { workspaceId }, sig), sig)
+      .then(() => undefined)
+      .catch((error: unknown) => console.warn(`[store] forgetWorkspaceRuns ${workspaceId}: ${message(error)}`))
   } catch {
     return Promise.resolve()
   }
