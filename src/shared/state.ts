@@ -67,6 +67,16 @@ export interface ArchivedWorkspace {
   taskCount: number
 }
 
+/** A room shelved in Settings > Archive; hidden from Rooms, Tasks, and the agent until restored or permanently deleted. */
+export interface ArchivedRoom {
+  id: string
+  title?: string
+  desc: string
+  fromTabName: string
+  archivedAt: number
+  taskCount: number
+}
+
 /** Names are trimmed and capped. Main rejects anything else. */
 export const WORKSPACE_NAME_MAX = 80
 
@@ -277,6 +287,8 @@ export interface AppState {
   workspaces: Workspace[]
   /** Tabs shelved in Settings > Archive, newest archived first. */
   archivedWorkspaces?: ArchivedWorkspace[]
+  /** Rooms shelved in Settings > Archive, newest archived first. */
+  archivedRooms?: ArchivedRoom[]
   /** Always the id of one of `workspaces`. */
   currentWorkspaceId: string
   /** The user's persistent grid size setting (columns × rows), remembered across restarts and applied to tabs. */
@@ -429,6 +441,14 @@ export type Action =
   /** Reopens a closed room onto the target tab, in the window given or the main window. */
   | { type: 'loop.reopen'; workspaceId: string; loop: string; window?: number }
   | { type: 'room.reopen'; workspaceId: string; room: string; window?: number }
+  /** Shelves a room (open or closed) into Settings > Archive, hiding it and its tasks/conversation from Rooms, Tasks, and the agent. */
+  | { type: 'room.archive'; workspaceId: string; room: string }
+  /** Shelves every closed owned room across active tabs into Settings > Archive. */
+  | { type: 'room.archiveAllClosed' }
+  /** Restores an archived room onto the active owned tab with its views, conversation, and tasks intact. */
+  | { type: 'room.restoreArchived'; id: string }
+  /** Permanently deletes an archived room, its conversation, and its archived tasks. */
+  | { type: 'room.deleteArchived'; id: string }
   /** Sets or clears a room's custom title. An empty string or the default Room N / room_N resets it. */
   | { type: 'loop.rename'; workspaceId: string; loop: string; title: string; desc?: string }
   | { type: 'room.rename'; workspaceId: string; room: string; title: string; desc?: string }

@@ -4,6 +4,7 @@ import type { Loops } from '../shared/loops/loops'
 import type {
   Memory,
   AppState,
+  ArchivedRoom,
   ArchivedWorkspace,
   BackgroundInfo,
   ConnectionInfo,
@@ -18,7 +19,12 @@ import type {
   Question,
   Welcome,
 } from '../shared/state'
-import { toPublicArchivedWorkspace, type StoredArchivedWorkspace } from '../shared/tabs/archive'
+import {
+  toPublicArchivedRoom,
+  toPublicArchivedWorkspace,
+  type StoredArchivedRoom,
+  type StoredArchivedWorkspace,
+} from '../shared/tabs/archive'
 import type { UpdateInfo } from '../shared/app/updates'
 import type { Task } from '../shared/tasks/tasks'
 import type { Theme } from '../shared/app/theme'
@@ -57,6 +63,8 @@ export interface MainState {
   workspaces: Workspace[]
   /** Tabs shelved in Settings > Archive, newest archived first. */
   archivedWorkspaces: StoredArchivedWorkspace[]
+  /** Rooms shelved in Settings > Archive, newest archived first. */
+  archivedRooms: StoredArchivedRoom[]
   /** Always the id of one of `workspaces`. */
   currentWorkspaceId: string
   /** The user's persistent grid size setting, stored in state.json and applied across tabs and restarts. */
@@ -204,6 +212,7 @@ const publicLoopsCache = new WeakMap<
 const publicClosedListCache = new WeakMap<Loops, AppState['closedLoops'][string]>()
 const publicMemoriesCache = new WeakMap<MainState['memories'], AppState['memories']>()
 const publicArchivedCache = new WeakMap<MainState['archivedWorkspaces'], ArchivedWorkspace[]>()
+const publicArchivedRoomsCache = new WeakMap<MainState['archivedRooms'], ArchivedRoom[]>()
 
 function stripProvider(p: StoredProvider | null): AppState['llm'] {
   if (!p) return null
@@ -262,6 +271,15 @@ function publicArchivedOf(archived: MainState['archivedWorkspaces']): ArchivedWo
   return cached
 }
 
+function publicArchivedRoomsOf(archived: MainState['archivedRooms']): ArchivedRoom[] {
+  let cached = publicArchivedRoomsCache.get(archived)
+  if (!cached) {
+    cached = archived.map(toPublicArchivedRoom)
+    publicArchivedRoomsCache.set(archived, cached)
+  }
+  return cached
+}
+
 /** The tree as the renderer sees it: each token reduced to whether one is saved, secrets left behind. */
 export function toPublic(state: MainState): AppState {
   const existing = publicStateCache.get(state)
@@ -276,6 +294,7 @@ export function toPublic(state: MainState): AppState {
     search: stripProvider(state.search),
     workspaces: state.workspaces,
     archivedWorkspaces: publicArchivedOf(state.archivedWorkspaces),
+    archivedRooms: publicArchivedRoomsOf(state.archivedRooms),
     currentWorkspaceId: state.currentWorkspaceId,
     ...(state.gridSize ? { gridSize: state.gridSize } : {}),
     grids: state.grids,

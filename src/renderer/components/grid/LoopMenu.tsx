@@ -217,6 +217,16 @@ export function LoopMenu({
             Close this room
           </button>
         )}
+        {!replica && (
+          <button
+            type="button"
+            data-archive
+            onClick={() => send({ type: 'room.archive', workspaceId, room: loop.id })}
+            className={item}
+          >
+            Archive this room
+          </button>
+        )}
         {replica ? null : confirming ? (
           <div data-confirm className="px-2 py-1">
             <p>

@@ -253,7 +253,10 @@ export function runTask(task: TaskRequest): Promise<TaskAskResult> {
       const loops = targetTabId ? (state.loops[targetTabId] ?? NO_LOOPS) : NO_LOOPS
       targetLoop = loops.list.find((one) => one.id === targetRoomId)
       if (!targetLoop) {
-        if (closedLoop(loops, targetRoomId) || archivedRoomIdsSet(state.archivedWorkspaces ?? []).has(targetRoomId)) {
+        if (
+          closedLoop(loops, targetRoomId) ||
+          archivedRoomIdsSet(state.archivedWorkspaces ?? [], state.archivedRooms ?? []).has(targetRoomId)
+        ) {
           return {
             text: '',
             inRoom: false,

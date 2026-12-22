@@ -238,12 +238,14 @@ export function startTasks(next: SchedulerDeps): void {
     if (after.budgets.dailyTokens !== before.budgets.dailyTokens) {
       void reconcileBudgetChange()
     }
-    if (after.archivedWorkspaces !== before.archivedWorkspaces) {
+    if (after.archivedWorkspaces !== before.archivedWorkspaces || after.archivedRooms !== before.archivedRooms) {
       syncTaskUnread()
       void rebaselineWatchesForArchiveChange(
         after.tasks,
         before.archivedWorkspaces ?? [],
         after.archivedWorkspaces ?? [],
+        before.archivedRooms ?? [],
+        after.archivedRooms ?? [],
       )
     }
     if (started && after.tasks !== before.tasks) arm()
@@ -409,10 +411,10 @@ export function setTaskEnabled(id: string, enabled: boolean, at = now()): Task {
   return task
 }
 
-/** Syncs unread task run counts from SQLite into the state tree, hiding counts for archived tabs' tasks. */
+/** Syncs unread task run counts from SQLite into the state tree, hiding counts for archived tabs' and rooms' tasks. */
 export function setTaskUnread(counts: Record<string, number>): void {
   update((state) => {
-    const archivedIds = archivedTaskIdsSet(state.archivedWorkspaces ?? [])
+    const archivedIds = archivedTaskIdsSet(state.archivedWorkspaces ?? [], state.archivedRooms ?? [])
     if (archivedIds.size === 0) return { ...state, taskUnread: counts }
     const filtered: Record<string, number> = {}
     for (const [id, n] of Object.entries(counts)) {
@@ -428,18 +430,26 @@ export function syncTaskUnread(): void {
 }
 
 /**
- * Re-baselines active room/SQL watch tasks silently after a tab is archived or restored so the
- * visibility shift itself does not look like newly arrived data and trigger a false alert.
+ * Re-baselines active room/SQL watch tasks silently after a tab or room is archived or restored so
+ * the visibility shift itself does not look like newly arrived data and trigger a false alert.
  */
 async function rebaselineWatchesForArchiveChange(
   tasks: readonly Task[],
   prevArchived: readonly { id: string; roomIds?: string[]; taskIds: string[]; chats: string[] }[],
   nextArchived: readonly { id: string; roomIds?: string[]; taskIds: string[]; chats: string[] }[],
+  prevRoomsArchived: readonly { closed: { loop: { id: string } }; chat: string; tasks: Task[] }[] = [],
+  nextRoomsArchived: readonly { closed: { loop: { id: string } }; chat: string; tasks: Task[] }[] = [],
 ): Promise<void> {
   const snapshot = deps?.snapshotObservation
   if (!snapshot) return
-  const prevRooms = new Set(prevArchived.flatMap((w) => w.roomIds ?? []))
-  const nextRooms = new Set(nextArchived.flatMap((w) => w.roomIds ?? []))
+  const prevRooms = new Set([
+    ...prevArchived.flatMap((w) => w.roomIds ?? []),
+    ...prevRoomsArchived.map((r) => r.closed.loop.id),
+  ])
+  const nextRooms = new Set([
+    ...nextArchived.flatMap((w) => w.roomIds ?? []),
+    ...nextRoomsArchived.map((r) => r.closed.loop.id),
+  ])
   const changedRooms = new Set<string>()
   for (const r of prevRooms) if (!nextRooms.has(r)) changedRooms.add(r)
   for (const r of nextRooms) if (!prevRooms.has(r)) changedRooms.add(r)
@@ -454,7 +464,7 @@ async function rebaselineWatchesForArchiveChange(
   })
   if (affected.length === 0) return
 
-  await syncArchivedStoreScope(archivedStoreScope(nextArchived))
+  await syncArchivedStoreScope(archivedStoreScope(nextArchived, nextRoomsArchived))
   for (const task of affected) {
     try {
       const existing = await readWatch(task.id)
@@ -711,7 +721,8 @@ async function execute(task: Task, options?: { manual?: boolean }): Promise<void
   } else {
     // Deterministic zero-token room / SQL watch: snapshot rooms + optional watchSql, diff against last committed baseline.
     const observe = taskObserveOf(current)
-    const archivedRooms = archivedRoomIdsSet(getState().archivedWorkspaces ?? [])
+    const stateNow = getState()
+    const archivedRooms = archivedRoomIdsSet(stateNow.archivedWorkspaces ?? [], stateNow.archivedRooms ?? [])
     if (
       !manual &&
       !current.watchSql?.trim() &&

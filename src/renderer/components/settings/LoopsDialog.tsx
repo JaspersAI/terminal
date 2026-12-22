@@ -159,6 +159,7 @@ export function LoopsDialog({ onClose }: Props): ReactElement {
     () => partitionRoomLog(allEntries),
     [allEntries],
   )
+  const closedOwnCount = useMemo(() => ownAllEntries.filter((entry) => !entry.open).length, [ownAllEntries])
   const log = useMemo(() => searchRooms(allEntries, query, extraText), [allEntries, query, extraText])
   const { own: ownLog, sharedWithYou: sharedLog } = useMemo(() => partitionRoomLog(log), [log])
   const showSharedSection = sharedAllEntries.length > 0 || collab.teammates.length > 0
@@ -284,7 +285,7 @@ export function LoopsDialog({ onClose }: Props): ReactElement {
               ? `Every room saved in memory across all tabs, ordered chronologically by last activity. Reopen a saved room onto ${workspace.name} to carry on where it stopped, or search by keyword.`
               : 'Every terminal session saved from start to finish, with its full conversation context.'}
           </p>
-          <div className="mt-3">
+          <div className="mt-3 flex items-center gap-2">
             <input
               ref={searchInput}
               id="rooms-search-input"
@@ -297,8 +298,19 @@ export function LoopsDialog({ onClose }: Props): ReactElement {
                   : 'Search terminal sessions by keyword or conversation…'
               }
               aria-label={mode === 'rooms' ? 'Search rooms' : 'Search sessions'}
-              className="w-full border border-border bg-background px-2.5 py-1.5 text-sm outline-none focus:border-foreground"
+              className="min-w-0 flex-1 border border-border bg-background px-2.5 py-1.5 text-sm outline-none focus:border-foreground"
             />
+            {mode === 'rooms' && closedOwnCount > 0 && (
+              <button
+                type="button"
+                id="archive-all-closed-rooms"
+                title="Move all closed rooms into Settings > Archive and hide them from the agent"
+                onClick={() => act({ type: 'room.archiveAllClosed' })}
+                className={BUTTON}
+              >
+                Archive closed ({closedOwnCount})
+              </button>
+            )}
           </div>
           {failed && <p className="mt-2 text-sm text-destructive">{failed}</p>}
         </div>
@@ -329,6 +341,9 @@ export function LoopsDialog({ onClose }: Props): ReactElement {
                       onJump={() => jumpToRoom(entry)}
                       onClose={() => act({ type: 'room.close', workspaceId: entry.workspaceId, room: entry.loop.id })}
                       onReopen={() => act({ type: 'room.reopen', workspaceId: workspace.id, room: entry.loop.id })}
+                      onArchive={() =>
+                        act({ type: 'room.archive', workspaceId: entry.workspaceId, room: entry.loop.id })
+                      }
                       onDelete={() => act({ type: 'room.delete', workspaceId: entry.workspaceId, room: entry.loop.id })}
                     />
                   )
@@ -524,6 +539,7 @@ interface RowProps {
   onJump: () => void
   onClose: () => void
   onReopen: () => void
+  onArchive: () => void
   onDelete: () => void
 }
 
@@ -537,6 +553,7 @@ function LogRow({
   onJump,
   onClose,
   onReopen,
+  onArchive,
   onDelete,
 }: RowProps): ReactElement {
   const [confirming, setConfirming] = useState(false)
@@ -615,6 +632,15 @@ function LogRow({
                 Reopen
               </button>
             )}
+            <button
+              type="button"
+              data-archive
+              title="Move room to Settings > Archive and hide it from the agent"
+              onClick={onArchive}
+              className={BUTTON}
+            >
+              Archive
+            </button>
             <button type="button" data-delete onClick={() => setConfirming(true)} className={BUTTON}>
               Delete
             </button>

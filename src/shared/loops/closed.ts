@@ -384,16 +384,23 @@ export function searchRooms<T extends LogEntry & { workspaceName?: string }>(
   })
 }
 
-/** The highest room sequence number across all active and archived tabs, so every new room gets a globally unique number. */
-export function globalSeq(loopsByTab: Record<string, Loops>, archived: readonly { loopSeq?: number }[] = []): number {
+/** The highest room sequence number across all active tabs, archived tabs, and archived rooms, so every new room gets a globally unique number. */
+export function globalSeq(
+  loopsByTab: Record<string, Loops>,
+  archivedTabs: readonly { loopSeq?: number }[] = [],
+  archivedRooms: readonly { closed: { loop: { id: string } } }[] = [],
+): number {
   let max = 0
   for (const one of Object.values(loopsByTab)) {
     if (one.seq > max) max = one.seq
     for (const r of one.list) max = Math.max(max, loopNumber(r.id))
     for (const c of one.closed ?? []) max = Math.max(max, loopNumber(c.loop.id))
   }
-  for (const tab of archived) {
+  for (const tab of archivedTabs) {
     if (typeof tab.loopSeq === 'number' && tab.loopSeq > max) max = tab.loopSeq
+  }
+  for (const room of archivedRooms) {
+    max = Math.max(max, loopNumber(room.closed.loop.id))
   }
   return max
 }

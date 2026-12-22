@@ -407,14 +407,21 @@ export async function roomSaid(loopId: string, note: string, text: string): Prom
  */
 export function watchLoops(): void {
   subscribe((next, prev) => {
-    if (next.loops === prev.loops && next.archivedWorkspaces === prev.archivedWorkspaces) return
+    const archiveChanged =
+      next.archivedWorkspaces !== prev.archivedWorkspaces || next.archivedRooms !== prev.archivedRooms
+    if (next.loops === prev.loops && !archiveChanged) return
     const stopped = next.loops === prev.loops ? [] : shut(prev.loops, next.loops)
-    const archivedKept = archivedChatsSet(next.archivedWorkspaces)
+    const archivedKept = archivedChatsSet(next.archivedWorkspaces, next.archivedRooms)
     const forgottenActive = next.loops === prev.loops ? [] : gone(prev.loops, next.loops, archivedKept)
-    const forgottenArchived =
-      next.archivedWorkspaces === prev.archivedWorkspaces
-        ? []
-        : archivedChatsGone(prev.archivedWorkspaces, next.archivedWorkspaces, next.loops)
+    const forgottenArchived = !archiveChanged
+      ? []
+      : archivedChatsGone(
+          prev.archivedWorkspaces,
+          next.archivedWorkspaces,
+          next.loops,
+          prev.archivedRooms,
+          next.archivedRooms,
+        )
     const forgotten = [...new Set([...forgottenActive, ...forgottenArchived])]
     if (stopped.length === 0 && forgotten.length === 0) return
     queueMicrotask(() => {
