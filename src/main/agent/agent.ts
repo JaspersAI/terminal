@@ -24,7 +24,7 @@ import {
   RESTATED_TIMEOUT_MS,
   windowFull,
 } from '../../shared/agent/stop'
-import type { Completion, Turn } from '../../shared/llm/llm'
+import type { Completion, Effort, ToolCall, ToolResult, Turn } from '../../shared/llm/llm'
 import { recordUsage, spentToday } from '../data/store'
 import { isLlmSleeping } from '../llm/http'
 import { placementGrid } from './tools/grid'
@@ -91,6 +91,14 @@ export interface Request {
   maxTokens?: number
   /** Whether round 1 resumes from a stalled turn and should start at low reasoning effort without burning `cuts`. */
   lowEffortFirstRound?: boolean
+  /** Optional per-round effort override (used by opt-in TSK-380 routine write trials when not already resting after a cut). */
+  roundEffort?: (round: number) => Effort | undefined
+  /** Optional pre-dispatch call guard (used by opt-in TSK-379 grouped writes to reject malformed/oversized batches cleanly). */
+  beforeCalls?: (calls: ToolCall[]) => { note: string } | null
+  /** Optional hook notified when a round times out or cuts off mid-call so callers can fall back to safer single-step behavior. */
+  onTimeoutOrCut?: (kind: 'timeout' | 'length') => void
+  /** Optional post-call hook returning a structured handoff reply to finish without an extra prose report round (opt-in TSK-381). */
+  afterCalls?: (info: { calls: ToolCall[]; results: ToolResult[]; joined: UserTurn[] }) => string | null
   /** The rounds of tool calls it gets, where the usual number is too few: a build is many short steps. */
   rounds?: number
   /** Characters of tool answers kept whole in front of the model at once (defaults to WHOLE_MAX). */
@@ -148,6 +156,10 @@ async function loop({
   quiet,
   maxTokens,
   lowEffortFirstRound = false,
+  roundEffort,
+  beforeCalls,
+  onTimeoutOrCut,
+  afterCalls,
   rounds: limit = MAX_ROUNDS,
   wholeMax,
   maxRunTokens,
@@ -249,6 +261,7 @@ async function loop({
       }
       const roundBegan = Date.now()
       let reply: Completion
+      const effectiveEffort = cuts > 0 || (lowEffortFirstRound && round === 1) ? ('low' as const) : roundEffort?.(round)
       try {
         reply = await request({
           round,
@@ -262,7 +275,7 @@ async function loop({
           shown: !quiet,
           maxTokens,
           timeoutMs: roundTimeoutMs,
-          ...(cuts > 0 || (lowEffortFirstRound && round === 1) ? { effort: 'low' as const } : {}),
+          ...(effectiveEffort ? { effort: effectiveEffort } : {}),
           restateOnTimeout: canRestateCut(available.length > 0, quiet, spent) || partial,
           abortOnSleep: partial || entry.origin === 'task',
         })
@@ -297,6 +310,7 @@ async function loop({
           })
           cuts = outcome.cuts
           if (outcome.kind === 'restate') {
+            onTimeoutOrCut?.('timeout')
             tryEscalate({ timedOut: true }, round)
             tell(outcome.tell)
             restate(history, prompt.round(), outcome.note)
@@ -370,6 +384,7 @@ async function loop({
         // A call cut off part way has arguments that stop mid-word. It is never run, and the reply is
         // not kept: the model is told what happened and asked again. A quiet run's words are for
         // whoever asked, so a reply cut off before any call is not an answer either: it is asked again.
+        onTimeoutOrCut?.('length')
         if (++cuts > CUTS_MAX) {
           if (partial) return finishPartial([reply.text, CUT_OFF].filter(Boolean).join('\n\n'))
           throw new Error(`${activeConfig.provider.name} kept running past its output limit.`)
@@ -382,6 +397,20 @@ async function loop({
         restate(history, prompt.round(), reply.toolCalls.length > 0 ? CUT_NOTE : CUT_TEXT_NOTE)
         round--
         continue
+      }
+
+      if (reply.toolCalls.length > 0 && !spent && beforeCalls) {
+        const rejected = beforeCalls(reply.toolCalls)
+        if (rejected) {
+          if (++cuts > CUTS_MAX) {
+            if (partial) return finishPartial([reply.text, CUT_OFF].filter(Boolean).join('\n\n'))
+            throw new Error(`${activeConfig.provider.name} emitted invalid grouped calls repeatedly.`)
+          }
+          tell('Grouped tool calls rejected before dispatch: nothing run, asking for one step at a time')
+          restate(history, prompt.round(), rejected.note)
+          round--
+          continue
+        }
       }
 
       if (reply.toolCalls.length === 0 || spent) {
@@ -468,6 +497,14 @@ async function loop({
         // answered in words, keep the box up so the user can read them.
         if (!quiet && !reply.text.trim()) emit({ kind: 'handed', runId: entry.runId })
         return handed
+      }
+      if (!signal.aborted && afterCalls) {
+        const completed = afterCalls({ calls: reply.toolCalls, results, joined })
+        if (completed !== null) {
+          history.push({ role: 'assistant', text: completed, toolCalls: [], raw: null })
+          log(`final: ${completed} [verified handoff]`)
+          return completed
+        }
       }
       if (reply.text && allHandoff) {
         log(`assistant: ${reply.text}`)

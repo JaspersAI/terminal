@@ -341,6 +341,7 @@ async function send(
     for (let reset = 0; ; reset++) {
       let sawFrame = false
       let emittedText = false
+      let sawCall = false
       const reader = anthropicStream(
         options.onText
           ? (delta) => {
@@ -349,7 +350,10 @@ async function send(
             }
           : undefined,
         options.onThinking,
-        options.onCall,
+        (name) => {
+          sawCall = true
+          options.onCall?.(name)
+        },
       )
       const requestHeaders = reset > 0 ? { ...headers, connection: 'close' } : headers
       try {
@@ -364,7 +368,14 @@ async function send(
         return readAnthropic(reader.done())
       } catch (err) {
         if (reader.finished() && canSalvageStream(err, options.signal)) return readAnthropic(reader.done())
-        if (sawFrame && !emittedText && !options.signal?.aborted && reset < RESET_RETRIES && isConnectionDrop(err)) {
+        if (
+          sawFrame &&
+          !emittedText &&
+          !sawCall &&
+          !options.signal?.aborted &&
+          reset < RESET_RETRIES &&
+          isConnectionDrop(err)
+        ) {
           continue
         }
         if (!refusedStreaming(err)) throw err

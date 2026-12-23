@@ -29,7 +29,21 @@ node --conditions=jaspers-source --disable-warning=MODULE_TYPELESS_PACKAGE_JSON 
 # 5. Aggregate consented Eye telemetry (`events.jsonl` file or directory) without emitting payloads
 node --conditions=jaspers-source --disable-warning=MODULE_TYPELESS_PACKAGE_JSON \
   tests/coding-agent/bench.ts eye --input /path/to/eye/sessions --out /tmp/eye-summary.json
+
+# 6. Paired comparison of disabled-by-default experiment variants (baseline, grouped-writes, low-effort-writes, verified-handoff, combined)
+node --conditions=jaspers-source --disable-warning=MODULE_TYPELESS_PACKAGE_JSON \
+  tests/coding-agent/bench.ts compare --mode replay --api anthropic --runs 5 --out /tmp/compare-replay.json
+
+# Live paired comparison (supports anthropic, openai, openrouter, google, jaspers, ollama, custom)
+node --conditions=jaspers-source --disable-warning=MODULE_TYPELESS_PACKAGE_JSON \
+  tests/coding-agent/bench.ts compare --mode live --provider anthropic --runs 5 --out /tmp/compare-anthropic.json
 ```
+
+## Opt-In Experiment Flags (Disabled by Default)
+
+- `JASPERS_BUILD_GROUPED_WRITES=1`: bounded grouped `write_file` calls (up to 4 files / 8 KiB, `plugin.tsx` last) for new plugins on verified streaming routes (`anthropic`, `openai-responses`).
+- `JASPERS_BUILD_LOW_EFFORT_WRITES=1`: low reasoning effort on settled post-approval routine write rounds on cache-safe effort routes (`anthropic`, `openai-responses`).
+- `JASPERS_BUILD_VERIFIED_HANDOFF=1`: structured verified build handoff without an extra prose report round on fresh, verified read-only builds.
 
 ## Fixtures
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { analyzeEyeLines } from '../../../../tests/coding-agent/eye-analyzer.ts'
-import { runBaselineReplay } from '../../../../tests/coding-agent/bench.ts'
+import { runBaselineReplay, runVariantComparisonReplay } from '../../../../tests/coding-agent/bench.ts'
 import { measurePromptFootprint, buildSyntheticPayloadMatrix } from '../../../../tests/coding-agent/fixtures.ts'
 import {
   mergeIntervals,
@@ -181,4 +181,56 @@ test('Eye JSONL analyzer isolates build_plugin runs and separates approval wait 
   assert.equal(run.hubLookupMs, 200)
   assert.equal(run.cacheReadTokens, 15000)
   assert.equal(run.ttftP50Ms, 350)
+})
+
+test('paired TSK-379/380/381 replay comparison cuts known-api-feed-table rounds from 7 to 3 on eligible routes while keeping live edits and correctness intact', async () => {
+  const report = await runVariantComparisonReplay(1, 'anthropic')
+  const roundsOf = (variant: keyof typeof report.variants, workflow: string) => {
+    const run = report.variants[variant].runs.find((r) => r.workflow === workflow)!
+    assert.equal(run.ok, true, `${variant}/${workflow} failed`)
+    return run
+  }
+
+  // Baseline: 7 rounds on known-api-feed-table, 4 rounds on live-edit-repair.
+  assert.equal(roundsOf('baseline', 'known-api-feed-table').totals.builderRounds, 7)
+  assert.equal(roundsOf('baseline', 'live-edit-repair').totals.builderRounds, 4)
+
+  // TSK-379 grouped writes: 7 -> 4 rounds on new plugin, live edit unchanged at 4 rounds.
+  assert.equal(roundsOf('grouped-writes', 'known-api-feed-table').totals.builderRounds, 4)
+  assert.equal(roundsOf('grouped-writes', 'live-edit-repair').totals.builderRounds, 4)
+
+  // TSK-380 low-effort writes: drops to low effort strictly on post-approval routine write rounds, stays medium on approval & repair.
+  const lowKnown = roundsOf('low-effort-writes', 'known-api-feed-table')
+  assert.equal(lowKnown.rounds[0]!.effort, 'medium')
+  assert.equal(lowKnown.rounds[1]!.effort, 'low')
+  assert.equal(lowKnown.rounds[2]!.effort, 'low')
+  const lowLive = roundsOf('low-effort-writes', 'live-edit-repair')
+  assert.equal(
+    lowLive.rounds.every((r) => r.effort === 'medium'),
+    true,
+  )
+
+  // TSK-381 verified handoff: skips prose report round (7 -> 6 on known-api-feed-table, 4 -> 3 on live-edit-repair).
+  assert.equal(roundsOf('verified-handoff', 'known-api-feed-table').totals.builderRounds, 6)
+  assert.equal(roundsOf('verified-handoff', 'live-edit-repair').totals.builderRounds, 3)
+
+  // Combined (TSK-382 candidate): 7 -> 3 rounds on known-api-feed-table (install -> grouped write -> verified handoff).
+  const combinedKnown = roundsOf('combined', 'known-api-feed-table')
+  assert.equal(combinedKnown.totals.builderRounds, 3)
+  assert.equal(combinedKnown.rounds[0]!.effort, 'medium')
+  assert.equal(combinedKnown.rounds[1]!.effort, 'low')
+  assert.equal(combinedKnown.rounds[2]!.effort, 'medium')
+
+  // On OpenAI Chat Completions (e.g. Jaspers/Vertex Gemini), grouped writes and low-effort flips stay off while verified handoff still saves the report round.
+  const openaiReport = await runVariantComparisonReplay(1, 'openai')
+  assert.equal(
+    openaiReport.variants['grouped-writes'].runs.find((r) => r.workflow === 'known-api-feed-table')!.totals
+      .builderRounds,
+    7,
+  )
+  assert.equal(
+    openaiReport.variants['verified-handoff'].runs.find((r) => r.workflow === 'known-api-feed-table')!.totals
+      .builderRounds,
+    6,
+  )
 })

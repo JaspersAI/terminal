@@ -43,6 +43,8 @@ export interface BuildRun {
   built: { id: string; purpose: string }[]
   /** Lessons learned from earlier plugin builds, newest first. */
   memories?: MemoryInfo[]
+  /** Opt-in TSK-379 trial: allow bounded grouped write_file calls for a new plugin on a verified route. */
+  groupedWrites?: boolean
 }
 
 export const BUILDER_ROLE =
@@ -123,12 +125,17 @@ export function builderSystem(reference: Reference, run: BuildRun): string[] {
         ]
       : []
   const memories = codingMemoryIndex(run.memories ?? [])
+  const grouped =
+    run.groupedWrites && !run.live
+      ? 'Grouped-write trial enabled for this new plugin: after install_plugin is approved, you may emit up to 4 small write_file calls (8 KB total) in one response, always placing plugin.tsx last. Keep large files (>150 lines) one per round; if a grouped reply cuts off or fails, fall back to one file per round from the observed files.'
+      : null
   const dynamic = [
     `The request: ${run.request}`,
     `The plugin id: ${run.id}. ${where}`,
     `Ids already taken: ${run.taken.length > 0 ? run.taken.join(', ') : 'none'}.`,
     ...built,
     ...(memories ? [memories] : []),
+    ...(grouped ? [grouped] : []),
     search,
     `Platform: ${run.platform}.`,
   ].join('\n')

@@ -104,6 +104,7 @@ export async function openai(
       for (let reset = 0; ; reset++) {
         let sawFrame = false
         let emittedText = false
+        let sawCall = false
         const reader = openaiStream(
           options.onText
             ? (delta) => {
@@ -111,7 +112,10 @@ export async function openai(
                 options.onText?.(delta)
               }
             : undefined,
-          options.onCall,
+          (name) => {
+            sawCall = true
+            options.onCall?.(name)
+          },
           options.onThinking,
         )
         const requestHeaders = reset > 0 ? { ...headers, connection: 'close' } : headers
@@ -135,7 +139,14 @@ export async function openai(
             )
           }
           if (reader.finished() && canSalvageStream(err, options.signal)) return readOpenai(reader.done())
-          if (sawFrame && !emittedText && !options.signal?.aborted && reset < RESET_RETRIES && isConnectionDrop(err)) {
+          if (
+            sawFrame &&
+            !emittedText &&
+            !sawCall &&
+            !options.signal?.aborted &&
+            reset < RESET_RETRIES &&
+            isConnectionDrop(err)
+          ) {
             continue
           }
           if (!refusedStreaming(err)) throw err
