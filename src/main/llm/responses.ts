@@ -3,6 +3,7 @@ import type { ProviderConfig } from '../secrets'
 import { getAttachedImages } from '../agent/attachments.ts'
 import { trimToolCalls } from '../../shared/agent/rounds.ts'
 import { cutShort } from '../../shared/agent/stop.ts'
+import { STALLED_TURN_MS } from '../../shared/llm/limits.ts'
 import type { Completion, CompleteOptions, Effort, ToolDefinition, Turn } from '../../shared/llm/llm'
 import {
   streams,
@@ -68,6 +69,7 @@ export async function openaiResponses(
     if (streams(options, model)) {
       const streamed = JSON.stringify({ ...body, stream: true })
       for (let reset = 0; ; reset++) {
+        const attemptBegan = Date.now()
         let sawFrame = false
         let emittedText = false
         let sawCall = false
@@ -93,10 +95,12 @@ export async function openaiResponses(
           return reader.done()
         } catch (err) {
           if (reader.finished() && canSalvageStream(err, options.signal)) return reader.done()
+          const elapsedMs = Date.now() - attemptBegan
           if (
             sawFrame &&
             !emittedText &&
             !sawCall &&
+            elapsedMs < STALLED_TURN_MS &&
             !options.signal?.aborted &&
             reset < RESET_RETRIES &&
             isConnectionDrop(err)

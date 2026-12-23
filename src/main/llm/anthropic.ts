@@ -5,6 +5,7 @@ import { INSTRUCTIONS, LARGE, WHOLE_MAX as ASIDE_WHOLE_MAX } from '../../shared/
 import { trimToolCalls } from '../../shared/agent/rounds.ts'
 import { cutShort } from '../../shared/agent/stop.ts'
 import { added } from '../../shared/agent/transcript.ts'
+import { STALLED_TURN_MS } from '../../shared/llm/limits.ts'
 import type { Completion, CompleteOptions, ToolDefinition, Turn } from '../../shared/llm/llm'
 import {
   streams,
@@ -339,6 +340,7 @@ async function send(
   if (streams(options, model)) {
     const streamed = JSON.stringify({ ...body, stream: true })
     for (let reset = 0; ; reset++) {
+      const attemptBegan = Date.now()
       let sawFrame = false
       let emittedText = false
       let sawCall = false
@@ -368,10 +370,12 @@ async function send(
         return readAnthropic(reader.done())
       } catch (err) {
         if (reader.finished() && canSalvageStream(err, options.signal)) return readAnthropic(reader.done())
+        const elapsedMs = Date.now() - attemptBegan
         if (
           sawFrame &&
           !emittedText &&
           !sawCall &&
+          elapsedMs < STALLED_TURN_MS &&
           !options.signal?.aborted &&
           reset < RESET_RETRIES &&
           isConnectionDrop(err)

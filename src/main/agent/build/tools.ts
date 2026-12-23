@@ -18,7 +18,7 @@ import { telling } from '../utils/runs'
 import { webFetchTool, webSearchTool } from '../tools/web'
 import { searchAvailable } from '../web/search'
 import { pluginLine, waitForBuild } from './check'
-import { runSaveTest } from './hooks'
+import { createSaveHandler } from './hooks'
 import {
   builtFolder,
   editBuildFile,
@@ -68,37 +68,33 @@ export function builderTools(
     : {}
   // What the build is waiting on is said under the run that asked for it, as the log has it.
   const tell = telling(context.runId, (line) => console.log(`[build] ${session.id}: ${line}`))
-  /** Adds the rebuild result (and optional fresh sample test rows) to a save's reply once plugin.tsx exists. */
-  const afterSave = async (line: string, rawTest?: unknown): Promise<string> => {
-    if (!session.folder.live || !fs.existsSync(path.join(session.folder.dir, 'plugin.tsx'))) return line
-    rebuildPlugin(session.id)
-    const info = await waitForBuild(session.id, watch, context.signal)
-    const built = `${line}\n${describeBuild(info, session.id)}`
-    if (!testOnSave || rawTest === undefined) return built
-    const tested = await runSaveTest({
-      pluginId: session.id,
-      plugin: info,
-      rawTest,
-      lookupSource: (sourceId) => {
-        const reg = getSource(sourceId)
-        return {
-          exists: Boolean(reg && !reg.def.internal),
-          writes: Boolean(reg?.def.writes),
-          confirm: Boolean(reg?.def.confirm),
-          connection: reg?.connection ?? null,
-        }
-      },
-      runFreshSource: async (sourceId, args) => {
-        const result = await runSource(sourceId, args, {
-          workspaceId: context.workspaceId,
-          signal: context.signal,
-          fresh: true,
-        })
-        return sourceOutput(result, { builder: true })
-      },
-    })
-    return tested ? `${built}\n${tested}` : built
-  }
+  const afterSave = createSaveHandler({
+    pluginId: session.id,
+    testOnSave,
+    canBuild: () => session.folder.live && fs.existsSync(path.join(session.folder.dir, 'plugin.tsx')),
+    rebuild: () => rebuildPlugin(session.id),
+    waitForBuild: () => waitForBuild(session.id, watch, context.signal),
+    describeBuild,
+    lookupSource: (sourceId) => {
+      const reg = getSource(sourceId)
+      return {
+        exists: Boolean(reg && !reg.def.internal),
+        writes: Boolean(reg?.def.writes),
+        confirm: Boolean(reg?.def.confirm),
+        noStore: Boolean(reg?.def.noStore),
+        scope: reg?.def.scope,
+        connection: reg?.connection ?? null,
+      }
+    },
+    runFreshSource: async (sourceId, args) => {
+      const result = await runSource(sourceId, args, {
+        workspaceId: context.workspaceId,
+        signal: context.signal,
+        fresh: true,
+      })
+      return sourceOutput(result, { builder: true })
+    },
+  })
   return [
     ...(searchAvailable() ? [searchTool] : []),
     fetchTool,

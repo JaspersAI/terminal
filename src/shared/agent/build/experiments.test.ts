@@ -205,13 +205,25 @@ test('TSK-380 low-effort write rounds apply only post-approval on routine settle
   assert.equal(resolveBuilderRoundEffort({ ...base, hasEntry: true }), 'medium')
 })
 
-test('TSK-381 test-on-save validates read-only plugin sources cleanly and refuses errors, side effects, connections, file producers, and missing secrets', () => {
+test('TSK-381 test-on-save parses stringified JSON safely, rejects invalid test.input, and fails closed on errors/privacy/side-effects', () => {
   assert.deepEqual(parseSaveTestSpec({ source: 'bench-rates/series', input: { series: 'DGS10' } }), {
-    source: 'bench-rates/series',
-    input: { series: 'DGS10' },
+    ok: true,
+    spec: { source: 'bench-rates/series', input: { series: 'DGS10' } },
   })
-  assert.equal(parseSaveTestSpec(null), null)
-  assert.equal(parseSaveTestSpec({ source: '   ' }), null)
+  // Supports JSON-stringified input and JSON-stringified test objects (matching run_source's readInput).
+  assert.deepEqual(parseSaveTestSpec({ source: 'bench-rates/series', input: '{"series":"DGS10"}' }), {
+    ok: true,
+    spec: { source: 'bench-rates/series', input: { series: 'DGS10' } },
+  })
+  assert.deepEqual(parseSaveTestSpec('{"source":"bench-rates/series","input":{"series":"DGS10"}}'), {
+    ok: true,
+    spec: { source: 'bench-rates/series', input: { series: 'DGS10' } },
+  })
+  // Rejects non-object / invalid JSON input instead of silently running with {}.
+  assert.equal(parseSaveTestSpec({ source: 'bench-rates/series', input: ['DGS10'] }).ok, false)
+  assert.equal(parseSaveTestSpec({ source: 'bench-rates/series', input: '{bad json' }).ok, false)
+  assert.equal(parseSaveTestSpec(null).ok, false)
+  assert.equal(parseSaveTestSpec({ source: '   ' }).ok, false)
 
   const spec = { source: 'bench-rates/series', input: { series: 'DGS10' } }
   const goodSource = { exists: true, writes: false, confirm: false, connection: null }
@@ -240,7 +252,25 @@ test('TSK-381 test-on-save validates read-only plugin sources cleanly and refuse
     }).run,
     false,
   )
-  // Side-effect (`writes` / `confirm`), connection, file-producing, or missing-secret sources skip auto-test.
+  // Side-effect (`writes` / `confirm`), `noStore`, `viewer`-scoped, connection, file-producing, or missing-secret sources skip auto-test.
+  assert.equal(
+    validateSaveTestTarget({
+      pluginId: 'bench-rates',
+      plugin: pluginInfo(),
+      spec,
+      sourceMeta: { ...goodSource, noStore: true },
+    }).run,
+    false,
+  )
+  assert.equal(
+    validateSaveTestTarget({
+      pluginId: 'bench-rates',
+      plugin: pluginInfo(),
+      spec,
+      sourceMeta: { ...goodSource, scope: 'viewer' },
+    }).run,
+    false,
+  )
   assert.equal(
     validateSaveTestTarget({
       pluginId: 'bench-rates',

@@ -281,7 +281,8 @@ async function loop({
         })
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err)
-        const elapsedMs = Date.now() - roundBegan
+        const elapsedMs =
+          err instanceof ProviderError && err.attemptMs !== undefined ? err.attemptMs : Date.now() - roundBegan
         // A refusal that is about the thread rather than the request is mended, and asked again.
         const mendable = !signal.aborted && mends < MENDS_MAX
         if (mendable && mend(history, sending, message, tell)) {
@@ -307,7 +308,6 @@ async function loop({
             elapsedMs,
             timeoutMs: roundTimeoutMs,
             sleeping: isLlmSleeping(),
-            afterToolCall: err instanceof ProviderError && err.afterToolCall,
           })
           cuts = outcome.cuts
           if (outcome.kind === 'restate') {
@@ -400,6 +400,7 @@ async function loop({
         continue
       }
 
+      let dispatchCalls = reply.toolCalls
       if (reply.toolCalls.length > 0 && !spent && beforeCalls) {
         const guarded = beforeCalls(reply.toolCalls)
         if (guarded && 'reject' in guarded) {
@@ -413,7 +414,9 @@ async function loop({
           continue
         }
         if (guarded && 'calls' in guarded) {
-          reply = { ...reply, toolCalls: guarded.calls }
+          // Reorder execution only; keep reply.toolCalls and reply.raw verbatim in history so provider
+          // signatures (Gemini thought_signature on index 0, Anthropic thinking/tool_use order) stay intact.
+          dispatchCalls = guarded.calls
         }
       }
 
@@ -462,10 +465,10 @@ async function loop({
         const flag = available.find((tool) => tool.name === call.name)?.readsOnly
         return typeof flag === 'function' ? flag(call.input) : flag === true
       }
-      const earlyJoined = !signal.aborted && shouldDeferForAdded(reply.toolCalls, readsOnly) ? (added?.() ?? []) : []
-      // All results from one round go back together, in one turn, with the state they left behind.
-      const results = await runCalls(
-        reply.toolCalls,
+      const earlyJoined = !signal.aborted && shouldDeferForAdded(dispatchCalls, readsOnly) ? (added?.() ?? []) : []
+      // All results from one round go back together, in one turn, matching the original reply.toolCalls order.
+      const rawResults = await runCalls(
+        dispatchCalls,
         context,
         available,
         log,
@@ -473,6 +476,10 @@ async function loop({
         earlierTurns,
         earlyJoined.length > 0,
       )
+      const results =
+        dispatchCalls === reply.toolCalls
+          ? rawResults
+          : reply.toolCalls.map((call, idx) => rawResults.find((r) => r.callId === call.id) ?? rawResults[idx]!)
       toolErrors += results.filter((r) => r.isError).length
       // What the user added while this round was in flight joins the thread after its results. The
       // state rides on the last turn of the round, so it is said once. A run stopped under its calls

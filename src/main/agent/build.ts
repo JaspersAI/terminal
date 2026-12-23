@@ -127,7 +127,7 @@ export async function runBuild(request: string, rawId: string, parent: ToolConte
   if (!isPluginId(id)) {
     throw new Error(`Give the plugin an id: lower-case letters, digits, and dashes, like fred or sec-filings.`)
   }
-  const config = configuredFor(buildChat(id))
+  const config = configuredFor(buildChat(id), parent.explicitEffort ? { effort: parent.explicitEffort } : undefined)
   const folder = await openFolder(id, ownerOf(id))
   const session: BuildSession = { id, request, folder, guard: {} }
   const controller = new AbortController()
@@ -162,10 +162,12 @@ export async function runBuild(request: string, rawId: string, parent: ToolConte
   let builtPlugin = getState().plugins[id]
   const experiments = readBuilderExperiments(process.env)
   const startedLive = folder.live
+  const explicitEffort = parent.explicitEffort !== undefined
   const hooks = createBuilderLoopHooks({
     experiments,
     provider: config.provider,
     defaultEffort: config.effort,
+    explicitEffort,
     reference: REFERENCE,
     request,
     history,

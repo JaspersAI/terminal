@@ -108,6 +108,8 @@ export function shouldRetryRoundError(
     abortOnSleep?: boolean
     sleeping?: boolean
     afterToolCall?: boolean
+    /** Count of prior mid-tool-call drops in this round (so prior 429/503 retries do not consume the 1 blip retry). */
+    toolCallDrops?: number
   },
   random: () => number = Math.random,
 ): RoundErrorDecision {
@@ -121,8 +123,9 @@ export function shouldRetryRoundError(
     abortOnSleep = false,
     sleeping = false,
     afterToolCall = false,
+    toolCallDrops = afterToolCall ? attempt : 0,
   } = options
-  const timedOut = isTurnTimeout(message, elapsedMs) || afterToolCall
+  const timedOut = isTurnTimeout(message, elapsedMs)
   const effectiveRetryAfterMs = timedOut ? null : retryAfterMs
   const sleepInterrupted = isSleepInterrupted(message, elapsedMs, timeoutMs, sleeping)
   if (sleepInterrupted) {
@@ -132,6 +135,11 @@ export function shouldRetryRoundError(
     return { action: 'retry', waitMs, waitAwake: true, sleepInterrupted: true }
   }
   if (timedOut && (restateOnTimeout || abortOnSleep || attempt >= 1)) {
+    return { action: 'throw', sleepInterrupted: false }
+  }
+  // A brief (< STALLED_TURN_MS) socket drop after tool-call streaming began gets one clean retry on a
+  // fresh connection instead of repeating the generation 6 times or falsely blaming output size.
+  if (afterToolCall && toolCallDrops >= 1) {
     return { action: 'throw', sleepInterrupted: false }
   }
   if (couldNotReach(message) && attempt >= CONNECTIVITY_RETRIES_MAX) {

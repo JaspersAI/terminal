@@ -10,12 +10,22 @@ import type { AddressInfo } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { writeBuildFile, editBuildFile, listFilesSync, type BuildFolder } from '../../src/main/agent/build/folder.ts'
-import { createBuilderLoopHooks, runSaveTest } from '../../src/main/agent/build/hooks.ts'
+import {
+  writeBuildFile,
+  editBuildFile,
+  listFilesSync,
+  readBuildFile,
+  type BuildFolder,
+} from '../../src/main/agent/build/folder.ts'
+import { createBuilderLoopHooks, createSaveHandler } from '../../src/main/agent/build/hooks.ts'
 import { complete } from '../../src/main/llm/llm.ts'
+import { bundlePlugin } from '../../src/main/plugins/bundle.ts'
+import { evaluatePlugin } from '../../src/main/plugins/plugin-eval.ts'
 import type { ProviderConfig } from '../../src/main/secrets.ts'
 import { DEFAULT_BUILDER_EXPERIMENTS, type BuilderExperiments } from '../../src/shared/agent/build/experiments.ts'
+import { describeFolder } from '../../src/shared/agent/build/files.ts'
 import { builderRound } from '../../src/shared/agent/build/prompt.ts'
+import { CUT_NOTE, CUTS_MAX, cutShort, restate } from '../../src/shared/agent/stop.ts'
 import type { Effort, ToolCall, ToolDefinition, Turn } from '../../src/shared/llm/llm.ts'
 import { findProvider, type LlmApi, type Provider } from '../../src/shared/llm/providers.ts'
 import type { PluginInfo } from '../../src/shared/state.ts'
@@ -55,10 +65,11 @@ function makeBuilderTools(testOnSave: boolean): ToolDefinition[] {
     ? {
         test: {
           type: 'object',
-          description: 'Optional fresh read-only sample test to run right after rebuild.',
+          description:
+            'Optional fresh read-only sample test to run right after the build settles so you receive build status and real rows in one turn.',
           properties: {
-            source: { type: 'string' },
-            input: { type: 'object' },
+            source: { type: 'string', description: 'Source id to test: <plugin>/<name>.' },
+            input: { type: 'object', description: 'Sample arguments for the source.', additionalProperties: true },
           },
           required: ['source'],
         },
@@ -69,6 +80,16 @@ function makeBuilderTools(testOnSave: boolean): ToolDefinition[] {
       name: 'fetch_page',
       description: 'Reads a web page as text.',
       parameters: { type: 'object', properties: { url: { type: 'string' } }, required: ['url'] },
+    },
+    {
+      name: 'list_files',
+      description: "The plugin folder's files and their sizes.",
+      parameters: { type: 'object', properties: {} },
+    },
+    {
+      name: 'read_file',
+      description: 'One file of the plugin folder, whole.',
+      parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
     },
     {
       name: 'install_plugin',
@@ -101,11 +122,16 @@ function makeBuilderTools(testOnSave: boolean): ToolDefinition[] {
       },
     },
     {
+      name: 'check_plugin',
+      description: 'Reports the current plugin build status.',
+      parameters: { type: 'object', properties: {} },
+    },
+    {
       name: 'run_source',
       description: 'Runs a registered plugin source with sample arguments.',
       parameters: {
         type: 'object',
-        properties: { source: { type: 'string' }, input: { type: 'object' } },
+        properties: { source: { type: 'string' }, input: { type: 'object', additionalProperties: true } },
         required: ['source'],
       },
     },
@@ -523,7 +549,80 @@ async function runSingleFixture(options: {
 
     const tools = makeBuilderTools(experiments.testOnSave)
     let sawBuildFailure = false
+    let cuts = 0
+    let latestValidated: ReturnType<typeof evaluatePlugin> | null = null
+    let latestBuildErrors: string[] = []
     const maxRounds = 12
+
+    const rebuildAndEval = async (): Promise<PluginInfo> => {
+      return tracker.measure('validation_build', async () => {
+        await fsp.mkdir(bundleOutDir, { recursive: true })
+        try {
+          const code = await bundlePlugin(pluginDir, path.join(bundleOutDir, 'bundle.js'))
+          latestValidated = evaluatePlugin(code, fixture.pluginId)
+          latestBuildErrors = []
+          buildVersion++
+          pluginState.status = 'ready'
+          if (sawBuildFailure) {
+            repairs++
+            sawBuildFailure = false
+          }
+        } catch (err) {
+          latestBuildErrors = [err instanceof Error ? err.message : String(err)]
+          pluginState.status = 'error'
+          sawBuildFailure = true
+        }
+        return pluginSnapshot()!
+      })
+    }
+
+    const runFreshRealSource = async (sourceId: string, args: Record<string, unknown>): Promise<string> => {
+      return tracker.measure('source_verify', async () => {
+        if (!latestValidated) await rebuildAndEval()
+        if (!latestValidated) throw new Error(`Plugin ${fixture.pluginId} is not built.`)
+        const sourceName = sourceId.split('/')[1] ?? ''
+        const sourceDef = latestValidated.sources[sourceName]
+        if (!sourceDef || !('run' in sourceDef)) throw new Error(`Unknown source "${sourceId}".`)
+        const parsedArgs = sourceDef.input.parse(args)
+        const rawResult = await sourceDef.run(parsedArgs, {
+          fetch: (url: string | URL | Request, init?: RequestInit) => fetch(url, init),
+          signal: new AbortController().signal,
+        } as never)
+        const rows = Array.isArray(rawResult) ? rawResult : (rawResult as { rows?: unknown[] })?.rows
+        return JSON.stringify(rows ?? rawResult)
+      })
+    }
+
+    const afterSave = createSaveHandler({
+      pluginId: fixture.pluginId,
+      testOnSave: experiments.testOnSave,
+      canBuild: () => live && fs.existsSync(path.join(pluginDir, 'plugin.tsx')),
+      rebuild: () => {},
+      waitForBuild: rebuildAndEval,
+      describeBuild: (info, id) =>
+        info?.status === 'error'
+          ? `${id}: error: ${latestBuildErrors[0] ?? 'unknown'}`
+          : `${id}: ready (build ${info?.version ?? buildVersion})`,
+      lookupSource: (sourceId) => {
+        const name = sourceId.startsWith(`${fixture.pluginId}/`) ? sourceId.slice(fixture.pluginId.length + 1) : ''
+        const def = name ? latestValidated?.sources[name] : undefined
+        return {
+          exists: Boolean(def && !def.internal),
+          writes: Boolean(def?.writes),
+          confirm: Boolean(def?.confirm),
+          noStore: Boolean(def?.noStore),
+          scope: def?.scope,
+          connection: null,
+        }
+      },
+      runFreshSource: runFreshRealSource,
+    })
+
+    const currentRoundContext = (): string =>
+      builderRound(
+        describeFolder(listFilesSync(folder())),
+        `${fixture.pluginId}: ${pluginState.status ?? 'not installed yet'}`,
+      )
 
     for (let round = 1; round <= maxRounds; round++) {
       const system = hooks.system()
@@ -531,7 +630,7 @@ async function runSingleFixture(options: {
       const requestBytes = systemBytes + Buffer.byteLength(JSON.stringify(history), 'utf8')
       const observer = createObservedFetch(config.provider.api, config.fetch)
       const observedConfig: ProviderConfig<'llm'> = { ...config, fetch: observer.fetch }
-      const roundEffort: Effort = hooks.roundEffort() ?? 'medium'
+      const roundEffort: Effort = cuts > 0 ? 'low' : (hooks.roundEffort() ?? 'medium')
 
       const roundStart = tracker.elapsed()
       let reply
@@ -594,54 +693,64 @@ async function runSingleFixture(options: {
         toolCallCount: reply.toolCalls.length,
       })
 
-      let calls = reply.toolCalls
-      if (calls.length > 0) {
-        const guarded = hooks.beforeCalls(calls)
-        if (guarded && 'reject' in guarded) {
-          failureOrigin = 'malformed_args'
+      if (cutShort(reply.stopReason) === 'length' && reply.toolCalls.length > 0) {
+        hooks.onTimeoutOrCut()
+        if (++cuts > CUTS_MAX) {
+          failureOrigin = 'truncated_length'
           break
         }
-        if (guarded && 'calls' in guarded) calls = guarded.calls
+        restate(history, currentRoundContext(), CUT_NOTE)
+        round--
+        continue
       }
 
-      history.push({ role: 'assistant', text: reply.text, toolCalls: calls, raw: reply.raw })
-      if (calls.length === 0) break
+      let dispatchCalls = reply.toolCalls
+      if (reply.toolCalls.length > 0) {
+        const guarded = hooks.beforeCalls(reply.toolCalls)
+        if (guarded && 'reject' in guarded) {
+          if (++cuts > CUTS_MAX) {
+            failureOrigin = 'malformed_args'
+            break
+          }
+          restate(history, currentRoundContext(), guarded.note)
+          round--
+          continue
+        }
+        if (guarded && 'calls' in guarded) dispatchCalls = guarded.calls
+      }
 
-      const results = []
-      for (const call of calls) {
+      // Keep assistant turn's toolCalls and raw verbatim; dispatch reordered calls and map results back.
+      history.push({ role: 'assistant', text: reply.text, toolCalls: reply.toolCalls, raw: reply.raw })
+      if (reply.toolCalls.length === 0) break
+
+      const rawResults: Array<{ callId: string; output: string; isError: boolean }> = []
+      for (const call of dispatchCalls) {
         const res = await executeBenchTool(call, {
           folder,
           setLive: () => {
             live = true
           },
-          bundleOutDir,
           fixture,
           tracker,
           approvalDelayMs,
-          testOnSave: experiments.testOnSave,
-          pluginSnapshot,
-          onBuildError: () => {
+          afterSave,
+          rebuildAndEval,
+          runFreshRealSource,
+          onSourceError: () => {
             sawBuildFailure = true
-            pluginState.status = 'error'
-          },
-          onBuildReady: () => {
-            buildVersion++
-            pluginState.status = 'ready'
-          },
-          onRepairSuccess: () => {
-            if (sawBuildFailure) {
-              repairs++
-              sawBuildFailure = false
-            }
           },
         })
-        results.push(res)
+        rawResults.push(res)
       }
-      hooks.afterCalls({ calls, results })
+      const results =
+        dispatchCalls === reply.toolCalls
+          ? rawResults
+          : reply.toolCalls.map((call, idx) => rawResults.find((r) => r.callId === call.id) ?? rawResults[idx]!)
+      hooks.afterCalls({ calls: reply.toolCalls, results })
       history.push({
         role: 'tool',
         results,
-        context: builderRound('(updated)', `${fixture.pluginId}: ${live ? 'ready' : 'not installed yet'}`),
+        context: currentRoundContext(),
       })
     }
 
@@ -703,15 +812,13 @@ async function executeBenchTool(
   deps: {
     folder: () => BuildFolder
     setLive: () => void
-    bundleOutDir: string
     fixture: BenchmarkFixture
     tracker: SpanTracker
     approvalDelayMs: number
-    testOnSave: boolean
-    pluginSnapshot: () => PluginInfo | undefined
-    onBuildError: () => void
-    onBuildReady: () => void
-    onRepairSuccess: () => void
+    afterSave: (line: string, rawTest?: unknown) => Promise<string>
+    rebuildAndEval: () => Promise<PluginInfo>
+    runFreshRealSource: (sourceId: string, args: Record<string, unknown>) => Promise<string>
+    onSourceError: () => void
   },
 ): Promise<{ callId: string; output: string; isError: boolean }> {
   try {
@@ -726,6 +833,23 @@ async function executeBenchTool(
         return body
       })
       return { callId: call.id, output: text, isError: false }
+    }
+
+    if (call.name === 'list_files') {
+      return { callId: call.id, output: describeFolder(listFilesSync(deps.folder())), isError: false }
+    }
+
+    if (call.name === 'read_file') {
+      return { callId: call.id, output: await readBuildFile(deps.folder(), call.input.path), isError: false }
+    }
+
+    if (call.name === 'check_plugin') {
+      const info = await deps.rebuildAndEval()
+      return {
+        callId: call.id,
+        output: `${deps.fixture.pluginId}: ${info.status} (build ${info.version})`,
+        isError: false,
+      }
     }
 
     if (call.name === 'install_plugin') {
@@ -745,55 +869,26 @@ async function executeBenchTool(
           ? writeBuildFile(deps.folder(), filePath, call.input.content)
           : editBuildFile(deps.folder(), filePath, call.input.old, call.input.new),
       )
-      const hasEntry = fs.existsSync(path.join(deps.folder().dir, 'plugin.tsx'))
-      if (deps.folder().live && hasEntry) {
-        const check = await deps.tracker.measure('validation_build', () =>
-          verifyPluginFixture(deps.folder().dir, deps.bundleOutDir, deps.fixture),
-        )
-        if (!check.bundled || !check.evaluated || !check.sourceVerified) {
-          deps.onBuildError()
-          return {
-            callId: call.id,
-            output: `Saved ${written.path}. Build/check error: ${check.details.join('; ')}`,
-            isError: false,
-          }
-        }
-        deps.onBuildReady()
-        deps.onRepairSuccess()
-        let reply = `Saved ${written.path}. ${deps.fixture.pluginId}: ready (${check.details.join(', ')})`
-        if (deps.testOnSave && call.input.test !== undefined) {
-          const tested = await deps.tracker.measure('source_verify', () =>
-            runSaveTest({
-              pluginId: deps.fixture.pluginId,
-              plugin: deps.pluginSnapshot(),
-              rawTest: call.input.test,
-              lookupSource: (sourceId) => ({
-                exists: sourceId === deps.fixture.testSource,
-                writes: false,
-                confirm: false,
-                connection: null,
-              }),
-              runFreshSource: async () =>
-                `Source ${deps.fixture.testSource} returned ${check.rowCount} valid rows (fields: ${deps.fixture.expectedFields.join(', ')}).`,
-            }),
-          )
-          if (tested) reply += `\n${tested}`
-        }
-        return { callId: call.id, output: reply, isError: false }
-      }
-      return { callId: call.id, output: `Wrote ${written.path} (${written.size} B).`, isError: false }
+      const prefix =
+        call.name === 'write_file'
+          ? `Wrote ${written.path} (${written.size} B).`
+          : `Edited ${written.path} (${written.size} B).`
+      return { callId: call.id, output: await deps.afterSave(prefix, call.input.test), isError: false }
     }
 
     if (call.name === 'run_source') {
-      const check = await deps.tracker.measure('source_verify', () =>
-        verifyPluginFixture(deps.folder().dir, deps.bundleOutDir, deps.fixture),
-      )
-      return {
-        callId: call.id,
-        output: check.sourceVerified
-          ? `Source ${deps.fixture.testSource} returned ${check.rowCount} valid rows.`
-          : `Source verification failed: ${check.details.join('; ')}`,
-        isError: !check.sourceVerified,
+      const sourceId = String(call.input.source ?? '')
+      const rawArgs = call.input.input
+      const args =
+        typeof rawArgs === 'object' && rawArgs !== null && !Array.isArray(rawArgs)
+          ? (rawArgs as Record<string, unknown>)
+          : {}
+      try {
+        const output = await deps.runFreshRealSource(sourceId, args)
+        return { callId: call.id, output, isError: false }
+      } catch (err) {
+        deps.onSourceError()
+        return { callId: call.id, output: err instanceof Error ? err.message : String(err), isError: true }
       }
     }
 

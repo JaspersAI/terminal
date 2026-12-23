@@ -214,18 +214,50 @@ export interface SaveTestSpec {
 export type SaveTestDecision =
   { run: true; source: string; input: Record<string, unknown> } | { run: false; note: string }
 
-/** Parses optional `test: { source, input? }` parameter on `write_file` / `edit_file`. */
-export function parseSaveTestSpec(raw: unknown): SaveTestSpec | null {
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null
-  const record = raw as Record<string, unknown>
+export type SaveTestParseResult = { ok: true; spec: SaveTestSpec } | { ok: false; note: string }
+
+/**
+ * Parses optional `test: { source, input? }` on `write_file` / `edit_file`, supporting JSON-stringified
+ * `test` or `test.input` (matching `run_source`'s `readInput`) and rejecting invalid non-object `input`
+ * instead of silently running the source with `{}`.
+ */
+export function parseSaveTestSpec(raw: unknown): SaveTestParseResult {
+  let obj: unknown = raw
+  if (typeof obj === 'string') {
+    const trimmed = obj.trim()
+    if (!trimmed)
+      return { ok: false, note: 'Test skipped: pass test as { source: "<plugin>/<name>", input?: { ... } }.' }
+    try {
+      obj = JSON.parse(trimmed)
+    } catch {
+      return { ok: false, note: 'Test skipped: test must be a JSON object { source, input? }.' }
+    }
+  }
+  if (typeof obj !== 'object' || obj === null || Array.isArray(obj)) {
+    return { ok: false, note: 'Test skipped: pass test as { source: "<plugin>/<name>", input?: { ... } }.' }
+  }
+  const record = obj as Record<string, unknown>
   const source = typeof record.source === 'string' ? record.source.trim() : ''
-  if (!source) return null
-  const rawInput = record.input
-  const input =
-    typeof rawInput === 'object' && rawInput !== null && !Array.isArray(rawInput)
-      ? (rawInput as Record<string, unknown>)
-      : {}
-  return { source, input }
+  if (!source) {
+    return { ok: false, note: 'Test skipped: pass test as { source: "<plugin>/<name>", input?: { ... } }.' }
+  }
+  let rawInput = record.input
+  if (rawInput === undefined || rawInput === null) {
+    return { ok: true, spec: { source, input: {} } }
+  }
+  if (typeof rawInput === 'string') {
+    const trimmed = rawInput.trim()
+    if (!trimmed) return { ok: true, spec: { source, input: {} } }
+    try {
+      rawInput = JSON.parse(trimmed)
+    } catch {
+      return { ok: false, note: 'Test skipped: test.input must be a valid JSON object of source arguments.' }
+    }
+  }
+  if (typeof rawInput !== 'object' || rawInput === null || Array.isArray(rawInput)) {
+    return { ok: false, note: 'Test skipped: test.input must be a JSON object of source arguments.' }
+  }
+  return { ok: true, spec: { source, input: rawInput as Record<string, unknown> } }
 }
 
 /**
@@ -238,7 +270,14 @@ export function validateSaveTestTarget(options: {
   pluginId: string
   plugin: PluginInfo | null | undefined
   spec: SaveTestSpec
-  sourceMeta: { exists: boolean; writes?: boolean; confirm?: boolean; connection?: string | null }
+  sourceMeta: {
+    exists: boolean
+    writes?: boolean
+    confirm?: boolean
+    noStore?: boolean
+    scope?: string
+    connection?: string | null
+  }
 }): SaveTestDecision {
   const { pluginId, plugin, spec, sourceMeta } = options
   if (!plugin || plugin.status !== 'ready' || plugin.errors.length > 0) {
@@ -249,6 +288,18 @@ export function validateSaveTestTarget(options: {
   }
   if (!sourceMeta.exists) {
     return { run: false, note: `Test skipped: source ${spec.source} is not registered on ${pluginId}.` }
+  }
+  if (sourceMeta.noStore) {
+    return {
+      run: false,
+      note: `Test skipped: ${spec.source} is marked noStore and must be tested directly with run_source so its output is never logged or persisted.`,
+    }
+  }
+  if (sourceMeta.scope === 'viewer') {
+    return {
+      run: false,
+      note: `Test skipped: ${spec.source} is viewer-scoped and must be tested directly with run_source.`,
+    }
   }
   if (sourceMeta.writes || sourceMeta.confirm) {
     return { run: false, note: `Test skipped: ${spec.source} has side effects or requires confirmation.` }
