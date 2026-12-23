@@ -1,24 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { builderRound, builderSystem, type BuildRun, type Reference } from './prompt.ts'
+import { builderRound, builderSystem, type BuildRun } from './prompt.ts'
 
-const reference: Reference = {
-  sdk: '# SDK reference\n\ndefinePlugin does things.',
-  tutorial: '# Writing a plugin\n\nA watchlist.',
-  types: [
-    { path: 'context.ts', content: 'export interface BackendContext {\n  jobs: Jobs\n}\n' },
-    { path: 'llm.ts', content: 'export interface Completion {\n  text: string\n}\n' },
-  ],
-  templates: [
-    {
-      name: 'feed',
-      files: [
-        { path: 'plugin.tsx', content: 'export default definePlugin({ id: "feed" })' },
-        { path: 'package.json', content: '{"name":"feed"}' },
-      ],
-    },
-  ],
-}
+const reference = ['sdk-reference.md', 'writing-a-plugin.md', 'context.ts', 'llm.ts', 'feed']
 
 const run: BuildRun = {
   request: 'chart the 10 year treasury yield from FRED',
@@ -42,29 +26,13 @@ test('the first block is the same for every run, and the second is the run', () 
   assert.match(dynamic!, /darwin/)
 })
 
-test('the fixed block carries the procedure, the rules, the templates whole, and the docs', () => {
+test('the fixed block points to bundled docs, SDK types, and starter templates on demand', () => {
   const [fixed] = builderSystem(reference, run)
   assert.match(fixed!, /You are the builder inside Jaspers Terminal/)
-  assert.match(fixed!, /1\. /)
-  assert.match(fixed!, /install_plugin/)
-  assert.match(fixed!, /run_source/)
-  assert.match(fixed!, /--- feed\/plugin\.tsx ---\nexport default definePlugin\(\{ id: "feed" \}\)\n/)
-  assert.match(fixed!, /--- feed\/package\.json ---\n\{"name":"feed"\}\n/)
-  assert.match(fixed!, /# SDK reference\n\ndefinePlugin does things\./)
-  assert.match(fixed!, /# Writing a plugin\n\nA watchlist\./)
-})
-
-test("the fixed block carries the SDK's own types for ctx, each file whole under its name, after the docs that name them", () => {
-  const [fixed] = builderSystem(reference, run)
-  assert.match(fixed!, /--- context\.ts ---\nexport interface BackendContext \{\n {2}jobs: Jobs\n\}\n/)
-  assert.match(fixed!, /--- llm\.ts ---\nexport interface Completion \{\n {2}text: string\n\}\n/)
-  const docs = fixed!.indexOf('## SDK reference')
-  const types = fixed!.indexOf('## SDK types')
-  const tutorial = fixed!.indexOf('## Writing a plugin, the tutorial')
-  assert.ok(docs > 0 && docs < types && types < tutorial, 'the docs, the types, the tutorial')
-  // Told they are the SDK's, and where a helper of its own gets ctx's type from, so it writes none.
-  assert.match(fixed!, /its own types for everything ctx gives/)
-  assert.match(fixed!, /import type \{ BackendContext \} from '@jaspers-ai\/sdk'/)
+  assert.match(fixed!, /read_build_reference/)
+  for (const name of reference) assert.ok(fixed!.includes(`- ${name}\n`))
+  assert.match(fixed!, /BackendContext/)
+  assert.match(fixed!, /install_plugin's template argument/)
 })
 
 test('the procedure asks for approval first, writes complete files in a single pass with plugin.tsx last, and validates on each save', () => {
@@ -84,6 +52,7 @@ test('the procedure asks for approval first, writes complete files in a single p
   assert.match(fixed!, /Call install_plugin again only when/)
   // Complete files in one pass, one file per round, with plugin.tsx last, rather than not-written-yet shells.
   assert.match(fixed!, /one file per round/)
+  assert.match(fixed!, /Use the package.json the app created/)
   assert.match(fixed!, /at most once per round/)
   assert.match(fixed!, /plugin\.tsx last/)
   assert.match(fixed!, /rather than throwing not written yet shells/)

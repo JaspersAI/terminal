@@ -26,6 +26,7 @@ import {
   type Owner,
 } from './folder'
 import { installPlugin, type InstallGuard } from './install'
+import { readReference, REFERENCE_NAMES, TEMPLATE_NAMES } from './reference'
 
 // The builder's own tools: the plugin folder, and the one call that puts the plugin in front of the
 // user. The folder starts as staging and becomes the live one when the plugin lands, so the session
@@ -55,6 +56,19 @@ export function builderTools(session: BuildSession, context: ToolContext): Tool[
   return [
     ...(searchAvailable() ? [searchTool] : []),
     fetchTool,
+    {
+      name: 'read_build_reference',
+      readsOnly: true,
+      description: 'Reads one bundled SDK document, type file, or complete starter template by name.',
+      parameters: {
+        type: 'object',
+        properties: { name: { type: 'string', enum: REFERENCE_NAMES } },
+        required: ['name'],
+      },
+      async run(input) {
+        return readReference(input.name)
+      },
+    },
     {
       name: 'list_files',
       readsOnly: true,
@@ -135,6 +149,11 @@ export function builderTools(session: BuildSession, context: ToolContext): Tool[
         type: 'object',
         properties: {
           purpose: { type: 'string', description: 'One line: what the plugin is for.' },
+          template: {
+            type: 'string',
+            enum: TEMPLATE_NAMES,
+            description: 'Optional starter example to include in the result. The app does not copy it into the plugin.',
+          },
           hosts: {
             type: 'array',
             items: { type: 'string' },
@@ -176,6 +195,11 @@ export function builderTools(session: BuildSession, context: ToolContext): Tool[
       },
       /** Requests approval, surfaces a notice while waiting, and keeps the session's installed folder. */
       async run(input) {
+        const name = input.template
+        if (name !== undefined && (typeof name !== 'string' || !TEMPLATE_NAMES.includes(name))) {
+          throw new Error(`Choose a starter template: ${TEMPLATE_NAMES.join(', ')}.`)
+        }
+        const template = name === undefined ? '' : readReference(name)
         let noticeId: string | null = null
         const { folder, info } = await installPlugin(session.folder, input, session.request, {
           home: jaspersHome(),
@@ -217,7 +241,8 @@ export function builderTools(session: BuildSession, context: ToolContext): Tool[
           now: () => new Date().toISOString(),
         })
         session.folder = folder
-        return describeBuild(info, session.id)
+        const line = describeBuild(info, session.id)
+        return template ? `${line}\n\nStarter template ${name}:\n${template}` : line
       },
     },
     {

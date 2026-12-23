@@ -1,31 +1,7 @@
-// What the builder is told. The first block never changes between runs, so a provider caches it: who
-// the builder is, the procedure a round at a time, the rules, the templates whole, and the SDK's own
-// documentation and types. The second block is the run: the request, the id, what is taken, what tools are
-// there. What is true each round (the folder, the plugin's line in the tree) rides on the tool turn,
-// as the grid does for the orchestrator. Written for a model that is not a frontier one: each step
-// names its tool, and the templates are the shape to copy rather than a description of one.
-
-/** One file the builder reads whole, under its name. */
-export interface ReferenceFile {
-  path: string
-  content: string
-}
-
-export interface Template {
-  name: string
-  files: ReferenceFile[]
-}
-
-/** The text the builder reads: the docs, the SDK's types, and the templates, handed in so a test can pass its own. */
-export interface Reference {
-  sdk: string
-  tutorial: string
-  /** The SDK's own source for `ctx`: what each capability takes and answers, which the docs only name. */
-  types: ReferenceFile[]
-  templates: Template[]
-}
-
 import { codingMemoryIndex, type MemoryInfo } from '../memory.ts'
+
+// The fixed instructions and reference index form a stable prefix. The run block is a snapshot
+// from the start of the build. Current folder and plugin status ride on each round instead.
 
 export interface BuildRun {
   request: string
@@ -46,14 +22,14 @@ export interface BuildRun {
 }
 
 export const BUILDER_ROLE =
-  "You are the builder inside Jaspers Terminal, a financial research app. The assistant handed you one request for a plugin: something the installed plugins cannot do. You get the user's approval with install_plugin before writing code, write the plugin's complete files with write_file (plugin.tsx last) while the app validates each save automatically, run what you wrote, fix what broke, and report. When coding memories from earlier builds are listed in your run instructions, recall any that bear on this build; when you hit an issue, have to correct yourself, or are corrected, save the lesson with remember so future builds start with it. Plugins are TypeScript against the Jaspers SDK. Its whole reference is below, with its own types for everything ctx gives and templates that are whole plugins to copy: never search the web for the SDK, where what turns up is other companies' products. When the reference shows no way to do something, the SDK has none: build what it can and say in your report what it cannot. Do the work yourself, round by round, and ask the user only for what you cannot find out: which service, when the request names none and none is obvious."
+  "You are the builder inside Jaspers Terminal, a financial research app. The assistant handed you one request for a plugin: something the installed plugins cannot do. You get the user's approval with install_plugin before writing code, write the plugin's complete files with write_file (plugin.tsx last) while the app validates each save automatically, run what you wrote, fix what broke, and report. When coding memories from earlier builds are listed in your run instructions, recall any that bear on this build; when you hit an issue, have to correct yourself, or are corrected, save the lesson with remember so future builds start with it. Plugins are TypeScript against the Jaspers SDK. Use read_build_reference for the bundled SDK docs, types, and starter templates. The web is for service documentation. When the SDK reference shows no way to do something, the SDK has none: build what it can and say in your report what it cannot. Do the work yourself, round by round, and ask the user only for what you cannot find out: which service, when the request names none and none is obvious."
 
 export const PROCEDURE = [
   'Procedure, one step a round or two:',
-  "1. Say in a line what the plugin will do and pick its kind: a feed (one function source that fetches an API), a feed with a view (the source and a table or chart the assistant places), a document producer (a source that writes a file under the plugin's data folder and opens it), or a connection (an MCP server the plugin reaches). Start from that template.",
+  "1. Say in a line what the plugin will do and pick its kind: a feed (one function source that fetches an API), a feed with a view (the source and a table or chart the assistant places), a document producer (a source that writes a file under the plugin's data folder and opens it), or a connection (an MCP server the plugin reaches). Use the matching template when you need an example. Request it in install_plugin's template argument to avoid a separate trip, or use read_build_reference during API discovery.",
   "2. Find the API: the endpoint's address, its parameters, how it takes the key, and an example response, whose field names are what your code reads; do not guess them. When you already know all four, skip this. If a coding memory listed in your run instructions bears on the service, SDK pattern, or package, read it with recall first, and if a plugin built here before reaches the same service, read its files first. Otherwise fetch_page the endpoint's documentation, from an address you know or what search_web finds for the service and the words API documentation. A page that reads nearly empty is drawn by JavaScript, and so is the rest of its site: read the same address with .md on the end, then the docs site's /llms.txt, which lists its pages; when those are empty too, the README of the service's official client library on GitHub. Stop reading when you have the four, in two or three rounds: build from what you have, and say in your report what you could not confirm. When the request names no service and none is obvious, ask_user which, offering two or three.",
-  '3. Call install_plugin before writing code, with the purpose in one line and everything the finished plugin will reach: the hosts, the capabilities, the secrets as key to label, the connections as "name: https://address", the packages the code will import beyond the SDK, react, and zod, and shell: true when the plugin reads files from ~/Jaspers/shell. The user is asked; on yes the app installs the packages and opens the live plugin folder so every file you save after plugin.tsx is validated automatically. Call install_plugin again only when the plugin turns out to need more than was approved (another host, package, capability, key, frame, or shell: true). Every host the code fetches goes in hosts exactly as it appears in the URL.',
-  '4. Write the complete files in a single pass with write_file, one file per round, ending with plugin.tsx last: package.json, any helper or view files (with styles.css when there is a view), and plugin.tsx last. Write each file complete rather than throwing not written yet shells and filling them in piece by piece, and call write_file or edit_file at most once per round when writing or rewriting code so buffered tool-call streams do not stall and time out. Keep files short, one job each: past about 150 lines (around 6 KB) a file is two — split static datasets, calculations, and view sections across separate files. Once plugin.tsx is written, each write_file and edit_file save automatically rebuilds the plugin and returns the build validation result (ready or the compiler/validation errors) without a separate check_plugin round.',
+  '3. Call install_plugin before writing code, with the purpose in one line and everything the finished plugin will reach: the hosts, the capabilities, the secrets as key to label, the connections as "name: https://address", the packages the code will import beyond the SDK, react, and zod, and shell: true when the plugin reads files from ~/Jaspers/shell. The user is asked; on yes the app creates the standard package.json if missing, installs the packages, and opens the live plugin folder so every file you save after plugin.tsx is validated automatically. Call install_plugin again only when the plugin turns out to need more than was approved (another host, package, capability, key, frame, or shell: true). Every host the code fetches goes in hosts exactly as it appears in the URL.',
+  '4. Write the complete files in a single pass with write_file, one file per round, ending with plugin.tsx last. Write any helper or view files first (with styles.css when there is a view). Use the package.json the app created. Write each file complete rather than throwing not written yet shells and filling them in piece by piece, and call write_file or edit_file at most once per round when writing or rewriting code so buffered tool-call streams do not stall and time out. Keep files short, one job each: past about 150 lines (around 6 KB) a file is two — split static datasets, calculations, and view sections across separate files. Once plugin.tsx is written, each write_file and edit_file save automatically rebuilds the plugin and returns the build validation result (ready or the compiler/validation errors) without a separate check_plugin round.',
   '5. When a source is ready, run_source it in the next round with a real argument (a well-known symbol, series, or id) and read the answer: rows with the fields you expect, or a clear error. A source that needs a key the user has not set says so; that is fine, report it and do not ask for the key yourself. Fix the code when the rows are wrong and run again.',
   '6. On an error from a save or a run, read it: it names the file and the line, or the rule broken. Fix those lines with edit_file; saving automatically rebuilds and returns the new build result (use check_plugin only if you need to re-read the build status without saving). Repeat until the plugin is ready. Whenever you experience a non-trivial issue, have to correct yourself (a compiler or validation error, an SDK or package pitfall, an API auth or response quirk, a runtime source error), or are corrected by the user or a follow-up request, save that lesson with remember { name, about, text } so future builds avoid the mistake. Do not start over from scratch, and do not change hosts or packages to work around an error without a reason.',
   '7. Report in a few lines: the plugin id; each source as <id>/<name> with its arguments; each view as <id>/<name> with the state it takes; the keys it asks for; what you ran and what came back. The assistant reads this to place the view or run the source for the user. Never claim something works that you did not run.',
@@ -72,40 +48,22 @@ export const BUILDER_RULES = [
   '- A connection is an MCP server over https, defineConnection({ url }), never a command: a plugin built here runs nothing of its own outside the sandbox.',
   "- A document producer declares capabilities: ['files'], writes with ctx.files.write('reports/<name>.<ext>', content) under the plugin's data folder, opens it with ctx.files.open(path), and returns { path }. Only pdf, xlsx, csv, docx, pptx, png, jpg, svg, txt, md, json, and html open.",
   "- When a plugin reads datasets or files prepared in ~/Jaspers/shell, pass shell: true to install_plugin (which grants read-only access and includes the 'files' capability), declare capabilities: ['files'] in definePlugin, and read or list them through ctx.files with the 'shell:' path prefix, like ctx.files.read('shell:dataset.csv') or ctx.files.list('shell:'). 'shell:' paths are read-only; write output files under the plugin's own data folder without a prefix.",
-  '- package.json is { "name": "<id>", "version": "1.0.0", "private": true, "type": "module" }. Packages are installed by the app from what install_plugin\'s packages lists, which writes dependencies and preserves them when package.json is written; never write node_modules or dependencies by hand.',
+  '- The app creates the standard package.json on first install. Only edit it if a specific change is needed. Packages and their manifest dependencies come from install_plugin; never write node_modules or dependencies by hand.',
   '- write_file writes a file whole; edit_file replaces one passage of a file and leaves the rest as it is. Draft new files complete in one pass with write_file, one file per round (ending with plugin.tsx last), and fix errors or update existing files with edit_file on one passage at a time rather than rewriting large files whole; never batch multiple large write_file or edit_file calls into a single round. Once installed and plugin.tsx exists, both write_file and edit_file automatically rebuild the plugin and return the build result.',
   '- Coding memories (remember and recall) are saved specifically for the coding process, separate from general user preferences: use recall { name } when a listed memory bears on this build, and call remember { name, about, text } when you hit an issue, have to correct yourself, or are corrected, writing over an existing name when updating an earlier lesson.',
   '- A No from the user is final for the request it answered: say what you wanted to build and stop, and do not ask again until a new request comes.',
 ].join('\n')
 
-/** What the types are, said above them: where a helper of the plugin's own gets ctx's type from. */
-export const TYPES_NOTE =
-  "What ctx is, exactly: the SDK's own source for it, every method with its arguments and what it answers. A source's run(args, ctx) and definePlugin's start(ctx) get a BackendContext. '@jaspers-ai/sdk' exports every type here by name, so a helper that takes ctx types it with import type { BackendContext } from '@jaspers-ai/sdk'."
-
-/** A file as the prompt shows it: its name on a line, then all of it. */
-function shown(path: string, content: string): string {
-  return `--- ${path} ---\n${content.trimEnd()}\n`
-}
-
-/** Two blocks: the fixed one, then the run's. */
-export function builderSystem(reference: Reference, run: BuildRun): string[] {
-  const templates = reference.templates
-    .map((template) =>
-      [
-        `### Template: ${template.name}`,
-        ...template.files.map((file) => shown(`${template.name}/${file.path}`, file.content)),
-      ].join('\n'),
-    )
-    .join('\n')
-  const types = reference.types.map((file) => shown(file.path, file.content)).join('\n')
+/** Two blocks: the fixed instructions and reference index, then the run's. */
+export function builderSystem(referenceNames: readonly string[], run: BuildRun): string[] {
   const fixed = [
     BUILDER_ROLE,
     PROCEDURE,
     BUILDER_RULES,
-    `## Templates\n\n${templates}`,
-    `## SDK reference\n\n${reference.sdk.trim()}`,
-    `## SDK types\n\n${TYPES_NOTE}\n\n${types}`,
-    `## Writing a plugin, the tutorial\n\n${reference.tutorial.trim()}`,
+    '## Bundled reference',
+    'Use read_build_reference with one name when you need exact details:',
+    ...referenceNames.map((name) => `- ${name}`),
+    'context.ts describes BackendContext, which source and plugin callbacks receive. Import its type from @jaspers-ai/sdk. Use llm.ts for the inputs and outputs of ctx.llm.',
   ].join('\n\n')
   const where = run.live
     ? 'It is installed already, from an earlier build: its files are in its folder, each write_file or edit_file save rebuilds it and returns the result automatically, and install_plugin is needed only when it reaches more than was approved.'

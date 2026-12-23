@@ -17,7 +17,7 @@ import {
 } from '../../../shared/plugins/build-record.ts'
 import type { PluginInfo } from '../../../shared/state.ts'
 import { readBuildRecordFile, writeBuildRecordFile } from '../../plugins/build-record.ts'
-import { fileContents, type BuildFolder } from './folder.ts'
+import { ensureBuildManifest, fileContents, type BuildFolder } from './folder.ts'
 import { hasShellApproval, writeShellApproval } from '../../plugins/shell-approval.ts'
 
 // install_plugin: the one place a plugin the assistant wrote is put in front of the user. The first
@@ -90,6 +90,7 @@ export async function installPlugin(
         userWrote ?? `The user did not approve building ${folder.id}. Say what you wanted to build and stop.`,
       )
     }
+    await ensureBuildManifest(folder)
     if (packageSpecs.length > 0) await deps.installPackages(folder.dir, packageSpecs)
     const record: BuildRecord = { purpose, request, at: deps.now(), approved: envelope }
     writeBuildRecordFile(folder.dir, record)

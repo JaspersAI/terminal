@@ -12,6 +12,7 @@ import {
   packageKey,
   packagesToDrop,
   placePackages,
+  pluginManifest,
   readPackument,
   type CachedPackage,
   type Packument,
@@ -399,7 +400,7 @@ function sizeOf(dir: string): number {
 /** The specs into package.json's dependencies, so the folder is an ordinary package afterwards. */
 async function recordDependencies(dir: string, roots: { name: string; range: string }[]): Promise<void> {
   const file = path.join(dir, 'package.json')
-  let manifest: Record<string, unknown> = { name: path.basename(dir), version: '1.0.0', private: true, type: 'module' }
+  let manifest = pluginManifest(path.basename(dir))
   try {
     const parsed: unknown = JSON.parse(await fsp.readFile(file, 'utf8'))
     if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed))

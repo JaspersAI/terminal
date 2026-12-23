@@ -11,7 +11,7 @@ import { buildRoot } from '../home'
 import { loopsOf, usePlugin } from '../loops/loops'
 import { getState, subscribe } from '../state'
 import { agentLoop } from './agent'
-import { REFERENCE } from './build/reference'
+import { REFERENCE_NAMES } from './build/reference'
 import {
   approvalEndedMessage,
   pluginLine,
@@ -145,10 +145,19 @@ export async function runBuild(request: string, rawId: string, parent: ToolConte
     keepOpen(chat, config, thread, fork, era)
     if (session.guard?.ended) controller.abort()
   }
-  // Once, so the run's block of the prompt reads the same every round.
-  const built = builtPlugins(id)
   const memories = await readCodingMemories()
   const begun = !folder.live && listFilesSync(folder).length > 0
+  const system = builderSystem(REFERENCE_NAMES, {
+    request,
+    id,
+    taken: Object.keys(getState().plugins).filter((other) => other !== id),
+    search: searchAvailable(),
+    platform: process.platform,
+    live: folder.live,
+    begun,
+    built: builtPlugins(id),
+    memories,
+  })
   const keepForLoop = (): void => {
     rememberBuildInRun(parent.runId, id)
     if (parent.loop !== undefined) usePlugin(parent.workspaceId, parent.loop, id)
@@ -174,18 +183,7 @@ export async function runBuild(request: string, rawId: string, parent: ToolConte
       history,
       context,
       prompt: {
-        system: () =>
-          builderSystem(REFERENCE, {
-            request,
-            id,
-            taken: Object.keys(getState().plugins).filter((other) => other !== id),
-            search: searchAvailable(),
-            platform: process.platform,
-            live: session.folder.live,
-            begun: !session.folder.live && begun,
-            built,
-            memories,
-          }),
+        system: () => system,
         round: () => roundState(),
       },
       tools: () => [

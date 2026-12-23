@@ -9,6 +9,7 @@ import {
   type FolderFile,
 } from '../../../shared/agent/build/files.ts'
 import { isPluginId, RESERVED_PLUGIN_NAMES } from '../../../shared/plugins/id.ts'
+import { pluginManifest } from '../../../shared/plugins/packages.ts'
 import { isNewerVersion } from '../../../shared/plugins/semver.ts'
 import { buildRoot, homePluginsRoot } from '../../home.ts'
 import { inside, isMissing, realpathLoose } from '../../plugins/confine.ts'
@@ -120,6 +121,16 @@ export async function writeBuildFile(folder: BuildFolder, raw: unknown, content:
   await fsp.mkdir(path.dirname(file), { recursive: true })
   await fsp.writeFile(file, written, { encoding: 'utf8', mode: 0o644 })
   return { path: rel, size: Buffer.byteLength(written, 'utf8') }
+}
+
+/** Creates the standard manifest once, preserving any file already staged by an earlier build. */
+export async function ensureBuildManifest(folder: BuildFolder): Promise<void> {
+  const { file } = await resolve(folder, 'package.json')
+  try {
+    await fsp.writeFile(file, `${JSON.stringify(pluginManifest(folder.id), null, 2)}\n`, { flag: 'wx', mode: 0o644 })
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err
+  }
 }
 
 /** Keeps package.json's dependencies and any higher version when the builder rewrites package.json. */

@@ -111,6 +111,10 @@ test('an approved first install writes the record, installs packages, lands the 
     assert.deepEqual(h.installed, [['left-pad@^1.3.0']])
     assert.equal(h.landed.length, 1)
     assert.equal(result.folder.live, true)
+    assert.equal(
+      await fsp.readFile(path.join(result.folder.dir, 'package.json'), 'utf8'),
+      '{"name":"rates","version":"1.0.0","private":true,"type":"module"}',
+    )
     const record = readBuildRecordFile(result.folder.dir)
     assert.deepEqual(record, {
       purpose: 'Exchange rates from Frankfurter',
@@ -124,29 +128,35 @@ test('an approved first install writes the record, installs packages, lands the 
   }
 })
 
-test('an empty staging folder before plugin.tsx is written asks for approval, installs packages, and lands returning info: null without waiting', async () => {
+test('an empty staging folder before plugin.tsx is written gets a default manifest after approval and lands without waiting for a build', async () => {
   const home = await fsp.mkdtemp(path.join(os.tmpdir(), 'jaspers-install-'))
   process.env['JASPERS_HOME'] = home
   try {
     const folder = await openFolder('rates', 'free')
     const h = harness(home, APPROVE)
     h.deps.wait = () => new Promise<PluginInfo>(() => {})
-    const result = await installPlugin(folder, { ...input, packages: ['left-pad@^1.3.0'] }, 'rates please', h.deps)
+    const result = await installPlugin(folder, input, 'rates please', h.deps)
     assert.deepEqual(h.events, ['notice', 'ask'])
     assert.equal(h.notices.length, 1)
     assert.match(h.notices[0]!, /rates/)
     assert.equal(h.asked.length, 1)
     assert.match(h.asked[0]!.code, /Files: +none/)
-    assert.deepEqual(h.installed, [['left-pad@^1.3.0']])
+    assert.deepEqual(h.installed, [])
     assert.equal(h.landed.length, 1)
     assert.equal(result.folder.live, true)
     assert.equal(result.info, null)
+    assert.deepEqual(JSON.parse(await fsp.readFile(path.join(result.folder.dir, 'package.json'), 'utf8')), {
+      name: 'rates',
+      version: '1.0.0',
+      private: true,
+      type: 'module',
+    })
     const record = readBuildRecordFile(result.folder.dir)
     assert.deepEqual(record, {
       purpose: 'Exchange rates from Frankfurter',
       request: 'rates please',
       at: '2026-09-30T18:00:00.000Z',
-      approved: { ...EMPTY_ENVELOPE, hosts: ['api.frankfurter.dev'], packages: ['left-pad'] },
+      approved: { ...EMPTY_ENVELOPE, hosts: ['api.frankfurter.dev'] },
     } satisfies BuildRecord)
   } finally {
     await fsp.rm(home, { recursive: true, force: true })

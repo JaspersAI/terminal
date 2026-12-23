@@ -164,3 +164,8 @@ function strings(raw: unknown): Record<string, string> | undefined {
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
+
+/** The standard manifest for a plugin folder before any dependencies are added. */
+export function pluginManifest(id: string): Record<string, unknown> {
+  return { name: id, version: '1.0.0', private: true, type: 'module' }
+}

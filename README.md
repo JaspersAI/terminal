@@ -55,7 +55,7 @@ Every data source in Jaspers Terminal is either a [Model Context Protocol (MCP)]
 
 Plugins are written in TypeScript using `@jaspers-ai/sdk` ([MIT](packages/sdk/LICENSE)): `definePlugin`, `defineConnection`, `defineSource`, and `defineView`, paired with React hooks (`usePanelState`, `useData`, `usePublish`, `usePublishText`, `useBridge`, `usePanel`).
 
-The Terminal provides React, React DOM, Zod, and `@jaspers-ai/sdk` at runtime through its host runtime (`jaspers-host://runtime/`), so a plugin folder in `~/Jaspers/plugins/<id>` does not require `node_modules` unless it imports third-party packages. Saving a file in `~/Jaspers/plugins/<id>` triggers an esbuild rebuild and remounts the view while preserving panel state. The SDK documentation ([`docs/sdk-reference.md`](docs/sdk-reference.md) and [`docs/writing-a-plugin.md`](docs/writing-a-plugin.md)) is imported via `?raw` into the coding agent's system prompt so manual and agent-generated plugins use the same definitions.
+The Terminal provides React, React DOM, Zod, and `@jaspers-ai/sdk` at runtime through its host runtime (`jaspers-host://runtime/`), so a plugin folder in `~/Jaspers/plugins/<id>` does not require `node_modules` unless it imports third-party packages. Saving a file in `~/Jaspers/plugins/<id>` triggers an esbuild rebuild and remounts the view while preserving panel state. The coding agent reads the same bundled SDK documentation ([`docs/sdk-reference.md`](docs/sdk-reference.md) and [`docs/writing-a-plugin.md`](docs/writing-a-plugin.md)) and starter templates on demand.
 
 ### 4. Open Source Licensing (BSL 1.1 / MIT) & Local SQLite Storage
 
