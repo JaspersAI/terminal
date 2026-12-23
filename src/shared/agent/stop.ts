@@ -122,14 +122,35 @@ export function resolveRoundFailure(options: {
   elapsedMs?: number
   timeoutMs?: number
   sleeping?: boolean
+  afterToolCall?: boolean
 }): RoundFailureAction {
-  const { message, cuts, hasTools, quiet, spent, partial, elapsedMs, timeoutMs, sleeping } = options
+  const {
+    message,
+    cuts,
+    hasTools,
+    quiet,
+    spent,
+    partial,
+    elapsedMs,
+    timeoutMs,
+    sleeping,
+    afterToolCall = false,
+  } = options
   if (isSleepInterrupted(message, elapsedMs, timeoutMs, sleeping)) {
     if (partial) return { kind: 'complete', cuts, text: PARTIAL_TIMEOUT_NOTE }
     return { kind: 'throw', cuts }
   }
-  if (!isTurnTimeout(message, elapsedMs)) return { kind: 'throw', cuts }
+  const timedOutTurn = isTurnTimeout(message, elapsedMs) || afterToolCall
+  if (!timedOutTurn) return { kind: 'throw', cuts }
   const nextCuts = cuts + 1
+  if (afterToolCall && canRestateCut(hasTools, quiet, spent) && nextCuts <= CUTS_MAX) {
+    return {
+      kind: 'restate',
+      cuts: nextCuts,
+      tell: 'Tool-call stream dropped mid-generation: nothing run, asking for a smaller step',
+      note: TIMEOUT_NOTE,
+    }
+  }
   const timedOut = turnTimeoutCut(message, nextCuts, hasTools, quiet, spent, elapsedMs)
   if (timedOut) {
     return { kind: 'restate', cuts: nextCuts, tell: timedOut.tell, note: timedOut.note }

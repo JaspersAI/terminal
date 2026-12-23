@@ -26,7 +26,7 @@ import {
 } from '../../shared/agent/stop'
 import type { Completion, Effort, ToolCall, ToolResult, Turn } from '../../shared/llm/llm'
 import { recordUsage, spentToday } from '../data/store'
-import { isLlmSleeping } from '../llm/http'
+import { isLlmSleeping, ProviderError } from '../llm/http'
 import { placementGrid } from './tools/grid'
 import type { Tool, ToolContext } from './tools/types'
 import { runCalls } from './utils/calls'
@@ -93,12 +93,12 @@ export interface Request {
   lowEffortFirstRound?: boolean
   /** Optional per-round effort override (used by opt-in TSK-380 routine write trials when not already resting after a cut). */
   roundEffort?: (round: number) => Effort | undefined
-  /** Optional pre-dispatch call guard (used by opt-in TSK-379 grouped writes to reject malformed/oversized batches cleanly). */
-  beforeCalls?: (calls: ToolCall[]) => { note: string } | null
+  /** Optional pre-dispatch call guard (used by opt-in TSK-379 grouped writes to reorder plugin.tsx last or reject malformed args). */
+  beforeCalls?: (calls: ToolCall[]) => { calls: ToolCall[] } | { reject: true; note: string } | null
   /** Optional hook notified when a round times out or cuts off mid-call so callers can fall back to safer single-step behavior. */
   onTimeoutOrCut?: (kind: 'timeout' | 'length') => void
-  /** Optional post-call hook returning a structured handoff reply to finish without an extra prose report round (opt-in TSK-381). */
-  afterCalls?: (info: { calls: ToolCall[]; results: ToolResult[]; joined: UserTurn[] }) => string | null
+  /** Optional post-call observer notified after tool calls settle. */
+  afterCalls?: (info: { calls: ToolCall[]; results: ToolResult[]; joined: UserTurn[] }) => void
   /** The rounds of tool calls it gets, where the usual number is too few: a build is many short steps. */
   rounds?: number
   /** Characters of tool answers kept whole in front of the model at once (defaults to WHOLE_MAX). */
@@ -307,6 +307,7 @@ async function loop({
             elapsedMs,
             timeoutMs: roundTimeoutMs,
             sleeping: isLlmSleeping(),
+            afterToolCall: err instanceof ProviderError && err.afterToolCall,
           })
           cuts = outcome.cuts
           if (outcome.kind === 'restate') {
@@ -400,16 +401,19 @@ async function loop({
       }
 
       if (reply.toolCalls.length > 0 && !spent && beforeCalls) {
-        const rejected = beforeCalls(reply.toolCalls)
-        if (rejected) {
+        const guarded = beforeCalls(reply.toolCalls)
+        if (guarded && 'reject' in guarded) {
           if (++cuts > CUTS_MAX) {
             if (partial) return finishPartial([reply.text, CUT_OFF].filter(Boolean).join('\n\n'))
             throw new Error(`${activeConfig.provider.name} emitted invalid grouped calls repeatedly.`)
           }
           tell('Grouped tool calls rejected before dispatch: nothing run, asking for one step at a time')
-          restate(history, prompt.round(), rejected.note)
+          restate(history, prompt.round(), guarded.note)
           round--
           continue
+        }
+        if (guarded && 'calls' in guarded) {
+          reply = { ...reply, toolCalls: guarded.calls }
         }
       }
 
@@ -499,12 +503,7 @@ async function loop({
         return handed
       }
       if (!signal.aborted && afterCalls) {
-        const completed = afterCalls({ calls: reply.toolCalls, results, joined })
-        if (completed !== null) {
-          history.push({ role: 'assistant', text: completed, toolCalls: [], raw: null })
-          log(`final: ${completed} [verified handoff]`)
-          return completed
-        }
+        afterCalls({ calls: reply.toolCalls, results, joined })
       }
       if (reply.text && allHandoff) {
         log(`assistant: ${reply.text}`)

@@ -1,18 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import {
-  evaluateVerifiedHandoff,
-  folderFingerprint,
-  parseVerifiedSourceOutput,
-  readBuilderExperiments,
-  reconcileFolderNote,
-  resolveBuilderRoundEffort,
-  shouldEnableGroupedWrites,
-  validateGroupedWriteCalls,
-  type VerifiedSourceEvidence,
-} from '../../shared/agent/build/experiments'
+import { readBuilderExperiments } from '../../shared/agent/build/experiments'
 import { describeFolder } from '../../shared/agent/build/files'
-import { builderRound, builderSystem } from '../../shared/agent/build/prompt'
+import { builderRound } from '../../shared/agent/build/prompt'
 import { forkOf } from '../../shared/agent/fork'
 import { closeOff } from '../../shared/agent/history'
 import { resumedAfterStall, TIMEOUT_NOTE } from '../../shared/agent/stop'
@@ -20,10 +10,10 @@ import { failedNote, STOPPED_NOTE } from '../../shared/agent/transcript'
 import { isPluginId } from '../../shared/plugins/id'
 import { buildRoot } from '../home'
 import { loopsOf, usePlugin } from '../loops/loops'
-import { getSource } from '../plugins/registry'
 import { getState, subscribe } from '../state'
 import { agentLoop } from './agent'
 import { REFERENCE } from './build/reference'
+import { createBuilderLoopHooks } from './build/hooks'
 import {
   approvalEndedMessage,
   pluginLine,
@@ -171,9 +161,31 @@ export async function runBuild(request: string, rawId: string, parent: ToolConte
   let text: string
   let builtPlugin = getState().plugins[id]
   const experiments = readBuilderExperiments(process.env)
-  let groupedFellBack = false
-  let lastWriteBuildVersion = getState().plugins[id]?.version ?? 0
-  let lastWriteStamp = folderFingerprint(listFilesSync(session.folder))
+  const startedLive = folder.live
+  const hooks = createBuilderLoopHooks({
+    experiments,
+    provider: config.provider,
+    defaultEffort: config.effort,
+    reference: REFERENCE,
+    request,
+    history,
+    startedLive,
+    isLive: () => session.folder.live,
+    hasEntry: () => fs.existsSync(path.join(session.folder.dir, 'plugin.tsx')),
+    listFiles: () => listFilesSync(session.folder),
+    pluginInfo: () => getState().plugins[id],
+    runContext: () => ({
+      request,
+      id,
+      taken: Object.keys(getState().plugins).filter((other) => other !== id),
+      search: searchAvailable(),
+      platform: process.platform,
+      live: session.folder.live,
+      begun: !session.folder.live && begun,
+      built,
+      memories,
+    }),
+  })
   const roundState = (note?: string): string =>
     builderRound(
       describeFolder(listFilesSync(session.folder)),
@@ -190,28 +202,11 @@ export async function runBuild(request: string, rawId: string, parent: ToolConte
       history,
       context,
       prompt: {
-        system: () =>
-          builderSystem(REFERENCE, {
-            request,
-            id,
-            taken: Object.keys(getState().plugins).filter((other) => other !== id),
-            search: searchAvailable(),
-            platform: process.platform,
-            live: session.folder.live,
-            begun: !session.folder.live && begun,
-            built,
-            memories,
-            groupedWrites: shouldEnableGroupedWrites({
-              experiments,
-              provider: config.provider,
-              live: session.folder.live,
-              fellBack: groupedFellBack,
-            }),
-          }),
+        system: hooks.system,
         round: () => roundState(),
       },
       tools: () => [
-        ...builderTools(session, context),
+        ...builderTools(session, context, { testOnSave: experiments.testOnSave }),
         ...codingMemoryTools,
         ...sourceTools(),
         ...conversationTools.filter((tool) => tool.name === 'ask_user'),
@@ -222,115 +217,10 @@ export async function runBuild(request: string, rawId: string, parent: ToolConte
       // a single call. This is the least it needs; a provider that gives more room keeps it.
       maxTokens: 16_000,
       lowEffortFirstRound: stalledBefore,
-      roundEffort: () =>
-        experiments.lowEffortWrites
-          ? resolveBuilderRoundEffort({
-              experiments,
-              provider: config.provider,
-              defaultEffort: config.effort,
-              explicitEffort: false,
-              live: session.folder.live,
-              request,
-              history,
-              pluginStatus: getState().plugins[id]?.status,
-              hasEntry: fs.existsSync(path.join(session.folder.dir, 'plugin.tsx')),
-            })
-          : undefined,
-      beforeCalls: (calls) => {
-        if (
-          !shouldEnableGroupedWrites({
-            experiments,
-            provider: config.provider,
-            live: session.folder.live,
-            fellBack: groupedFellBack,
-          })
-        ) {
-          return null
-        }
-        const check = validateGroupedWriteCalls(calls)
-        if (check.ok) return null
-        groupedFellBack = true
-        return { note: reconcileFolderNote(listFilesSync(session.folder), check.note) }
-      },
-      onTimeoutOrCut: () => {
-        if (experiments.groupedWrites) groupedFellBack = true
-      },
-      afterCalls: ({ calls, results, joined }) => {
-        const filesNow = listFilesSync(session.folder)
-        const stampNow = folderFingerprint(filesNow)
-        const pluginNow = getState().plugins[id]
-        if (calls.some((c) => c.name === 'write_file' || c.name === 'edit_file')) {
-          if (results.some((r) => r.isError)) groupedFellBack = true
-          lastWriteStamp = stampNow
-          lastWriteBuildVersion = pluginNow?.version ?? lastWriteBuildVersion
-          return null
-        }
-        if (!experiments.verifiedHandoff) return null
-        const state = getState()
-        const evidence: VerifiedSourceEvidence[] = []
-        for (let i = 0; i < calls.length; i++) {
-          const call = calls[i]!
-          const res = results[i]
-          if (call.name !== 'run_source' || !res) continue
-          const sourceId = typeof call.input.source === 'string' ? call.input.source.trim() : ''
-          const reg = sourceId ? getSource(sourceId) : undefined
-          const parsed = res.isError ? { rowCount: 0, fields: [] } : parseVerifiedSourceOutput(res.output)
-          const rawArgs = call.input.input
-          const args =
-            typeof rawArgs === 'object' && rawArgs !== null && !Array.isArray(rawArgs)
-              ? (rawArgs as Record<string, unknown>)
-              : {}
-          evidence.push({
-            sourceId,
-            args,
-            rowCount: parsed.rowCount,
-            fields: parsed.fields,
-            writes: Boolean(reg?.def.writes),
-            confirm: Boolean(reg?.def.confirm),
-            isError: Boolean(res.isError),
-            verifiedAtBuildVersion: pluginNow?.version ?? 0,
-            folderStampAtVerify: lastWriteStamp === stampNow ? stampNow : `${stampNow}:changed`,
-          })
-        }
-        const declaredSources = Object.values(state.sources)
-          .filter((s) => s.plugin === id && !s.internal)
-          .map((s) => ({
-            id: s.id,
-            description: s.description,
-            params: s.parameterNames
-              ? s.parameterNames
-                  .split(',')
-                  .map((p) => p.trim())
-                  .filter(Boolean)
-              : [],
-          }))
-        const declaredViews = Object.values(state.views)
-          .filter((v) => v.plugin === id)
-          .map((v) => {
-            const props = (v.stateSchema as { properties?: Record<string, unknown> })?.properties
-            return {
-              id: v.id,
-              title: v.title,
-              stateKeys: props ? Object.keys(props) : [],
-              renders: v.renders,
-            }
-          })
-        const decision = evaluateVerifiedHandoff({
-          enabled: experiments.verifiedHandoff,
-          pluginId: id,
-          plugin: pluginNow,
-          calls,
-          results,
-          joinedUserTurns: joined.length,
-          aborted: context.signal?.aborted === true,
-          lastWriteBuildVersion,
-          currentFolderStamp: stampNow,
-          evidence,
-          declaredSources,
-          declaredViews,
-        })
-        return decision.handoff ? decision.message : null
-      },
+      roundEffort: () => hooks.roundEffort(),
+      beforeCalls: hooks.beforeCalls,
+      onTimeoutOrCut: hooks.onTimeoutOrCut,
+      afterCalls: hooks.afterCalls,
       rounds: BUILD_ROUNDS,
       outOfRounds: () => {
         ranOut = true

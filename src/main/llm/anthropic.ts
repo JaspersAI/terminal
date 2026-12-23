@@ -1,4 +1,4 @@
-import { post, sse } from './http.ts'
+import { post, ProviderError, sse } from './http.ts'
 import type { ProviderConfig } from '../secrets'
 import { getAttachedImages } from '../agent/attachments.ts'
 import { INSTRUCTIONS, LARGE, WHOLE_MAX as ASIDE_WHOLE_MAX } from '../../shared/agent/aside.ts'
@@ -377,6 +377,10 @@ async function send(
           isConnectionDrop(err)
         ) {
           continue
+        }
+        if (sawCall && !options.signal?.aborted && isConnectionDrop(err)) {
+          const message = err instanceof Error ? err.message : String(err)
+          throw new ProviderError(message, null, null, true)
         }
         if (!refusedStreaming(err)) throw err
         withoutStreaming.add(model)

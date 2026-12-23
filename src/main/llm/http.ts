@@ -26,12 +26,20 @@ export class ProviderError extends Error {
   readonly status: number | null
   /** How long the provider asked to be left alone, from `retry-after`. */
   readonly retryAfterMs: number | null
+  /** True when a streamed socket dropped after tool-call generation had already begun. */
+  readonly afterToolCall: boolean
 
-  constructor(message: string, status: number | null = null, retryAfterMs: number | null = null) {
+  constructor(
+    message: string,
+    status: number | null = null,
+    retryAfterMs: number | null = null,
+    afterToolCall = false,
+  ) {
     super(message)
     this.name = 'ProviderError'
     this.status = status
     this.retryAfterMs = retryAfterMs
+    this.afterToolCall = afterToolCall
   }
 }
 

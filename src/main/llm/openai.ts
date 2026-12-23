@@ -149,6 +149,10 @@ export async function openai(
           ) {
             continue
           }
+          if (sawCall && !options.signal?.aborted && isConnectionDrop(err)) {
+            const message = err instanceof Error ? err.message : String(err)
+            throw new ProviderError(message, null, null, true)
+          }
           if (!refusedStreaming(err)) throw err
           withoutStreaming.add(model)
           break

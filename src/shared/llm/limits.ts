@@ -107,6 +107,7 @@ export function shouldRetryRoundError(
     restateOnTimeout?: boolean
     abortOnSleep?: boolean
     sleeping?: boolean
+    afterToolCall?: boolean
   },
   random: () => number = Math.random,
 ): RoundErrorDecision {
@@ -119,8 +120,9 @@ export function shouldRetryRoundError(
     restateOnTimeout = false,
     abortOnSleep = false,
     sleeping = false,
+    afterToolCall = false,
   } = options
-  const timedOut = isTurnTimeout(message, elapsedMs)
+  const timedOut = isTurnTimeout(message, elapsedMs) || afterToolCall
   const effectiveRetryAfterMs = timedOut ? null : retryAfterMs
   const sleepInterrupted = isSleepInterrupted(message, elapsedMs, timeoutMs, sleeping)
   if (sleepInterrupted) {

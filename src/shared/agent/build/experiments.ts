@@ -1,6 +1,7 @@
 // Disabled-by-default experiment switches and pure safety/eligibility rules for coding-agent
 // latency trials: TSK-379 (grouped writes), TSK-380 (low-effort routine writes), and TSK-381
-// (verified build handoff without a prose report round). Pure: no Node or DOM imports.
+// (fresh test-on-save so the builder inspects real rows without an extra run_source round).
+// Pure: no Node or DOM imports.
 
 import type { Effort, Turn } from '../../llm/llm.ts'
 import type { LlmApi, Provider } from '../../llm/providers.ts'
@@ -8,18 +9,18 @@ import type { PluginInfo } from '../../state.ts'
 import { describeFolder, type FolderFile } from './files.ts'
 
 export interface BuilderExperiments {
-  /** TSK-379: allow bounded grouped write_file calls for new plugins on verified routes. */
+  /** TSK-379: allow grouped write_file calls for new plugins before plugin.tsx is written. */
   groupedWrites: boolean
   /** TSK-380: apply low reasoning effort on settled post-approval routine write rounds. */
   lowEffortWrites: boolean
-  /** TSK-381: return structured verified build handoff without an extra builder prose report round. */
-  verifiedHandoff: boolean
+  /** TSK-381: allow optional fresh read-only source test on write_file/edit_file save so the model still inspects real rows. */
+  testOnSave: boolean
 }
 
 export const DEFAULT_BUILDER_EXPERIMENTS: Readonly<BuilderExperiments> = {
   groupedWrites: false,
   lowEffortWrites: false,
-  verifiedHandoff: false,
+  testOnSave: false,
 }
 
 /** Reads opt-in experiment switches from environment variables; all default to false. */
@@ -31,7 +32,7 @@ export function readBuilderExperiments(env: Record<string, string | undefined>):
   return {
     groupedWrites: on('JASPERS_BUILD_GROUPED_WRITES'),
     lowEffortWrites: on('JASPERS_BUILD_LOW_EFFORT_WRITES'),
-    verifiedHandoff: on('JASPERS_BUILD_VERIFIED_HANDOFF'),
+    testOnSave: on('JASPERS_BUILD_TEST_ON_SAVE') || on('JASPERS_BUILD_VERIFIED_HANDOFF'),
   }
 }
 
@@ -39,95 +40,89 @@ export function readBuilderExperiments(env: Record<string, string | undefined>):
 // TSK-379: Grouped file writes on verified provider routes (new plugins only)
 // ---------------------------------------------------------------------------
 
-/** Maximum write_file calls allowed in a single grouped builder response. */
-export const GROUPED_WRITE_MAX_FILES = 4
-/** Maximum combined UTF-8 byte size across all write_file contents in one grouped round (8 KiB). */
-export const GROUPED_WRITE_MAX_BYTES = 8 * 1024
+/** Soft prompt guidance for grouping small new-plugin files (never discards intact valid model output). */
+export const GROUPED_WRITE_SOFT_MAX_FILES = 4
+export const GROUPED_WRITE_SOFT_MAX_BYTES = 8 * 1024
 
 /**
- * Provider routes verified for bounded grouped-write trials based on TSK-378 diagnosis:
- * - Anthropic Messages (`anthropic`, `bedrock`) sends `eager_input_streaming: true`.
- * - OpenAI Responses (`openai-responses`) streams `function_call_arguments.delta` frames.
- * - OpenAI Chat Completions (`jaspers`/Vertex Gemini, `google`, `openrouter`, `ollama`, `custom`)
- *   remains excluded because 60-day production Eye telemetry proved 95.5–172.9 s p95 pre-first-token
- *   server buffering on `jaspers/code` single-file tool calls.
+ * Provider routes eligible for opt-in grouped-write trials:
+ * - Anthropic Messages (`anthropic`, `bedrock`): sends `eager_input_streaming: true`.
+ * - OpenAI Responses (`openai-responses`): streams `function_call_arguments.delta`.
+ * - Jaspers (`jaspers`): primary user route (25/27 recent builds, 0 timeouts in 304 calls since Nov 28);
+ *   eligible behind the disabled-by-default trial switch so paired live A/B can measure small-plugin grouping.
+ * - Other open/local Chat Completions routes (`ollama`, `custom`, `openrouter`, etc.) stay single-file until probed.
  */
 export function isGroupedWriteEligibleRoute(provider: Pick<Provider<LlmApi>, 'id' | 'api'>): boolean {
-  return provider.api === 'anthropic' || provider.api === 'openai-responses'
+  return provider.api === 'anthropic' || provider.api === 'openai-responses' || provider.id === 'jaspers'
 }
 
+/**
+ * Whether grouped writes are active for this builder round:
+ * - Requires a NEW plugin (`!startedLive`) whose entry file (`plugin.tsx`) has not been written yet (`!hasEntry`).
+ *   Using `startedLive` rather than `session.folder.live` ensures grouping stays ON right after `install_plugin`
+ *   lands the empty folder as live, and switches OFF as soon as `plugin.tsx` exists or on any live edit.
+ */
 export function shouldEnableGroupedWrites(options: {
   experiments: BuilderExperiments
   provider: Pick<Provider<LlmApi>, 'id' | 'api'>
-  live: boolean
+  startedLive: boolean
+  hasEntry: boolean
   fellBack: boolean
 }): boolean {
   return (
     options.experiments.groupedWrites &&
-    !options.live &&
+    !options.startedLive &&
+    !options.hasEntry &&
     !options.fellBack &&
     isGroupedWriteEligibleRoute(options.provider)
   )
 }
 
-export type GroupedWriteCheck = { ok: true } | { ok: false; reason: string; note: string }
+export type GroupedWriteDecision<T> =
+  { kind: 'ok'; calls: T[]; reordered: boolean } | { kind: 'reject'; reason: string; note: string }
 
 /**
- * Pre-dispatch safety check for grouped `write_file` rounds. Ensures malformed/truncated tool JSON
- * (which `parseArguments` converts to `{}`), oversized batches, or misordered entry files (`plugin.tsx`
- * before helper/view files) are rejected cleanly BEFORE any partial file writes hit disk.
+ * Pre-dispatch safety check for multi-file `write_file` rounds:
+ * - Rejects BEFORE any file hits disk ONLY when a `write_file` call has malformed/incomplete arguments
+ *   (e.g., missing `path` or `content` because `parseArguments` turned broken JSON into `{}`).
+ * - Never throws away an already-generated intact batch for exceeding soft size/file hints.
+ * - When all calls are valid `write_file` calls and `plugin.tsx` appears before helper/view files,
+ *   reorders `plugin.tsx` to the end so supporting files exist before automatic validation runs.
  */
-export function validateGroupedWriteCalls(
-  calls: readonly { id: string; name: string; input: Record<string, unknown> }[],
-): GroupedWriteCheck {
+export function prepareGroupedWriteCalls<T extends { id: string; name: string; input: Record<string, unknown> }>(
+  calls: readonly T[],
+): GroupedWriteDecision<T> {
   const writes = calls.filter((c) => c.name === 'write_file')
-  if (writes.length <= 1) return { ok: true }
+  if (writes.length <= 1) return { kind: 'ok', calls: [...calls], reordered: false }
 
-  if (writes.length > GROUPED_WRITE_MAX_FILES) {
-    return {
-      ok: false,
-      reason: `grouped write count ${writes.length} exceeds limit ${GROUPED_WRITE_MAX_FILES}`,
-      note: `Your grouped write response had ${writes.length} write_file calls (limit ${GROUPED_WRITE_MAX_FILES}), so nothing was written. Fall back to writing one complete file per round, ending with plugin.tsx last.`,
-    }
-  }
-
-  let totalBytes = 0
-  let entryIndex = -1
   for (let i = 0; i < writes.length; i++) {
     const input = writes[i]!.input
     const filePath = typeof input.path === 'string' ? input.path.trim() : ''
     const content = typeof input.content === 'string' ? input.content : null
     if (!filePath || content === null) {
       return {
-        ok: false,
+        kind: 'reject',
         reason: `malformed write_file arguments at call index ${i}`,
         note: 'One of the grouped write_file calls had incomplete or malformed arguments, so nothing in that round was written. Fall back to writing one complete file per round, ending with plugin.tsx last.',
       }
     }
-    totalBytes += utf8Bytes(content)
-    const normalized = filePath.replace(/\\/g, '/').replace(/^\.\//, '')
-    if (normalized === 'plugin.tsx' || normalized.endsWith('/plugin.tsx')) {
-      entryIndex = i
+  }
+
+  // Reorder plugin.tsx last only when every call in the round is write_file (preserving non-write ordering otherwise).
+  if (calls.every((c) => c.name === 'write_file')) {
+    const isEntry = (call: T): boolean => {
+      const raw = typeof call.input.path === 'string' ? call.input.path.trim() : ''
+      const normalized = raw.replace(/\\/g, '/').replace(/^\.\//, '')
+      return normalized === 'plugin.tsx' || normalized.endsWith('/plugin.tsx')
+    }
+    const entries = calls.filter(isEntry)
+    const others = calls.filter((c) => !isEntry(c))
+    if (entries.length > 0 && !isEntry(calls[calls.length - 1]!)) {
+      return { kind: 'ok', calls: [...others, ...entries], reordered: true }
     }
   }
 
-  if (totalBytes > GROUPED_WRITE_MAX_BYTES) {
-    return {
-      ok: false,
-      reason: `grouped write payload ${totalBytes} B exceeds limit ${GROUPED_WRITE_MAX_BYTES} B`,
-      note: `Your grouped write response totaled ${totalBytes} bytes (limit ${GROUPED_WRITE_MAX_BYTES} bytes), so nothing was written. Fall back to writing one complete file per round, ending with plugin.tsx last.`,
-    }
-  }
-
-  if (entryIndex >= 0 && entryIndex !== writes.length - 1) {
-    return {
-      ok: false,
-      reason: 'plugin.tsx must be the last write_file call in a grouped round',
-      note: 'In a grouped write round, plugin.tsx must be the last write_file call so helper and view files exist before validation runs. Nothing was written; fall back to writing one complete file per round with plugin.tsx last.',
-    }
-  }
-
-  return { ok: true }
+  return { kind: 'ok', calls: [...calls], reordered: false }
 }
 
 /** Recovery guidance listing the exact files currently on disk before retrying in single-file mode. */
@@ -144,8 +139,7 @@ export function reconcileFolderNote(files: readonly FolderFile[], reason: string
  * Provider routes eligible for per-round low-effort writes:
  * - Anthropic Messages (`output_config.effort`) and OpenAI Responses (`reasoning.effort`).
  * - Excludes `jaspers` / `google` (Vertex Gemini): `model.ts` proved mid-thread effort flipping
- *   busts Vertex's implicit prefix cache (64 KB builder prompt), and 60d Eye showed `code/low`
- *   round p50 (19.0 s) slower than `code/medium` (17.6 s).
+ *   busts Vertex's implicit prefix cache (64 KB builder prompt).
  * - Excludes `ollama`, `custom`, and other Chat Completions routes without guaranteed effort support.
  */
 export function isLowEffortWriteEligibleRoute(provider: Pick<Provider<LlmApi>, 'id' | 'api'>): boolean {
@@ -172,12 +166,8 @@ const DISCOVERY_OR_UNCERTAINTY_TOOLS = new Set([
 
 /**
  * Resolves the reasoning effort for one builder round when TSK-380 is enabled.
- * Keeps normal effort for:
- * - discovery / pre-approval rounds (`!live`)
- * - explicit user effort choices (`explicitEffort`)
- * - providers without effort support or where mid-thread flipping busts prefix cache
- * - ambiguous/custom requests
- * - repair rounds (any tool error in the previous turn, or `pluginStatus === 'error'`, or post-entry edits)
+ * Keeps normal effort for discovery, pre-approval, explicit user overrides, cache-sensitive or
+ * non-effort routes, ambiguous/custom requests, and repair/post-entry rounds.
  */
 export function resolveBuilderRoundEffort(options: {
   experiments: BuilderExperiments
@@ -199,7 +189,6 @@ export function resolveBuilderRoundEffort(options: {
   if (pluginStatus === 'error') return defaultEffort
   if (isAmbiguousOrCustomBuildRequest(request)) return defaultEffort
 
-  // Inspect the most recent assistant+tool pair to verify approval/writes are settled with zero errors or discovery.
   const lastTurn = history[history.length - 1]
   const prevTurn = history[history.length - 2]
   if (!lastTurn || lastTurn.role !== 'tool' || !prevTurn || prevTurn.role !== 'assistant') return defaultEffort
@@ -213,195 +202,68 @@ export function resolveBuilderRoundEffort(options: {
 }
 
 // ---------------------------------------------------------------------------
-// TSK-381: Verified build handoff without a prose report round
+// TSK-381: Fresh read-only test-on-save (eliminates separate run_source turn
+//          while keeping the model in the loop to inspect real rows)
 // ---------------------------------------------------------------------------
 
-export interface VerifiedSourceEvidence {
-  sourceId: string
-  args: Record<string, unknown>
-  rowCount: number
-  fields: string[]
-  writes: boolean
-  confirm: boolean
-  isError: boolean
-  verifiedAtBuildVersion: number
-  folderStampAtVerify: string
+export interface SaveTestSpec {
+  source: string
+  input: Record<string, unknown>
 }
 
-export interface HandoffSourceMeta {
-  id: string
-  description?: string
-  params?: string[]
-}
+export type SaveTestDecision =
+  { run: true; source: string; input: Record<string, unknown> } | { run: false; note: string }
 
-export interface HandoffViewMeta {
-  id: string
-  title: string
-  instructions?: string
-  stateKeys?: string[]
-  renders?: string[]
+/** Parses optional `test: { source, input? }` parameter on `write_file` / `edit_file`. */
+export function parseSaveTestSpec(raw: unknown): SaveTestSpec | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null
+  const record = raw as Record<string, unknown>
+  const source = typeof record.source === 'string' ? record.source.trim() : ''
+  if (!source) return null
+  const rawInput = record.input
+  const input =
+    typeof rawInput === 'object' && rawInput !== null && !Array.isArray(rawInput)
+      ? (rawInput as Record<string, unknown>)
+      : {}
+  return { source, input }
 }
-
-export type VerifiedHandoffDecision = { handoff: true; message: string } | { handoff: false; reason: string }
 
 /**
- * Decides whether a builder round that just verified its source(s) via `run_source` can return
- * structured metadata + verification evidence directly to the parent without an extra prose report
- * model round. Fails closed on missing keys, stale revisions, concurrent edits, empty/uncertain rows,
- * side effects, connections, document producers, queued user messages, or cancellation.
+ * Validates whether an automatic fresh sample test may execute immediately after a build settles.
+ * Fails closed on build errors, external sources, side-effect (`writes` / `confirm`) sources,
+ * connections, file-producing capabilities, or missing required secrets, returning a clear note so
+ * the model follows the normal recovery or reporting path.
  */
-export function evaluateVerifiedHandoff(input: {
-  enabled: boolean
+export function validateSaveTestTarget(options: {
   pluginId: string
-  plugin: PluginInfo | undefined
-  calls: readonly { name: string; input: Record<string, unknown> }[]
-  results: readonly { output: string; isError?: boolean }[]
-  joinedUserTurns: number
-  aborted: boolean
-  lastWriteBuildVersion: number
-  currentFolderStamp: string
-  evidence: readonly VerifiedSourceEvidence[]
-  declaredSources: readonly HandoffSourceMeta[]
-  declaredViews: readonly HandoffViewMeta[]
-}): VerifiedHandoffDecision {
-  if (!input.enabled) return { handoff: false, reason: 'disabled' }
-  if (input.aborted) return { handoff: false, reason: 'aborted' }
-  if (input.joinedUserTurns > 0) return { handoff: false, reason: 'queued_user_changes' }
-  if (input.calls.length === 0 || !input.calls.every((c) => c.name === 'run_source')) {
-    return { handoff: false, reason: 'non_verify_calls_in_round' }
+  plugin: PluginInfo | null | undefined
+  spec: SaveTestSpec
+  sourceMeta: { exists: boolean; writes?: boolean; confirm?: boolean; connection?: string | null }
+}): SaveTestDecision {
+  const { pluginId, plugin, spec, sourceMeta } = options
+  if (!plugin || plugin.status !== 'ready' || plugin.errors.length > 0) {
+    return { run: false, note: 'Test skipped: plugin build is not ready.' }
   }
-  if (input.results.length !== input.calls.length || input.results.some((r) => r.isError)) {
-    return { handoff: false, reason: 'verification_error' }
+  if (!spec.source.startsWith(`${pluginId}/`)) {
+    return { run: false, note: `Test skipped: ${spec.source} does not belong to ${pluginId}.` }
   }
-
-  const plugin = input.plugin
-  if (!plugin || plugin.status !== 'ready' || plugin.errors.length > 0 || plugin.version <= 0) {
-    return { handoff: false, reason: 'plugin_not_ready' }
+  if (!sourceMeta.exists) {
+    return { run: false, note: `Test skipped: source ${spec.source} is not registered on ${pluginId}.` }
   }
-  if (plugin.version < input.lastWriteBuildVersion) {
-    return { handoff: false, reason: 'stale_build_version' }
+  if (sourceMeta.writes || sourceMeta.confirm) {
+    return { run: false, note: `Test skipped: ${spec.source} has side effects or requires confirmation.` }
   }
-  if (plugin.secrets.some((s) => !s.set && !s.optional)) {
-    return { handoff: false, reason: 'missing_required_secret' }
-  }
-  if (plugin.connections.length > 0) {
-    return { handoff: false, reason: 'connection_plugin_requires_report' }
+  if (sourceMeta.connection) {
+    return { run: false, note: `Test skipped: ${spec.source} runs on a connection and must be tested explicitly.` }
   }
   if (plugin.capabilities.includes('files')) {
-    return { handoff: false, reason: 'file_capability_requires_report' }
+    return { run: false, note: 'Test skipped: file-producing plugins must be tested explicitly.' }
   }
-
-  if (input.evidence.length === 0) {
-    return { handoff: false, reason: 'no_verified_evidence' }
-  }
-
-  const prefix = `${input.pluginId}/`
-  const verifiedIds = new Set<string>()
-  for (const item of input.evidence) {
-    if (!item.sourceId.startsWith(prefix)) return { handoff: false, reason: 'external_source_call' }
-    if (item.isError) return { handoff: false, reason: 'source_run_failed' }
-    if (item.writes || item.confirm) return { handoff: false, reason: 'side_effect_source' }
-    if (item.verifiedAtBuildVersion !== plugin.version) return { handoff: false, reason: 'stale_verification_version' }
-    if (item.folderStampAtVerify !== input.currentFolderStamp)
-      return { handoff: false, reason: 'folder_changed_after_verify' }
-    if (item.rowCount <= 0 || item.fields.length === 0) return { handoff: false, reason: 'empty_or_uncertain_rows' }
-    verifiedIds.add(item.sourceId)
-  }
-
-  // If the plugin declares views with explicit `renders`, require every rendered source to be verified.
-  for (const view of input.declaredViews) {
-    if (view.renders && view.renders.length > 0 && !view.renders.every((src) => verifiedIds.has(src))) {
-      return { handoff: false, reason: 'unverified_view_source' }
+  if (plugin.secrets.some((s) => !s.set && !s.optional)) {
+    return {
+      run: false,
+      note: 'Test skipped: a required API key is not set yet. Report the missing key without asking for its value.',
     }
   }
-
-  const lines: string[] = [`Built and verified ${input.pluginId} (build ${plugin.version}).`]
-  if (input.declaredSources.length > 0) {
-    lines.push('Sources:')
-    for (const src of input.declaredSources) {
-      const params = src.params && src.params.length > 0 ? ` (${src.params.join(', ')})` : ''
-      const desc = src.description ? ` — ${src.description}` : ''
-      lines.push(`- ${src.id}${params}${desc}`)
-    }
-  }
-  if (input.declaredViews.length > 0) {
-    lines.push('Views:')
-    for (const view of input.declaredViews) {
-      const state = view.stateKeys && view.stateKeys.length > 0 ? ` [state: ${view.stateKeys.join(', ')}]` : ''
-      const instr = view.instructions ? ` — ${view.instructions}` : ''
-      lines.push(`- ${view.id} (${view.title})${state}${instr}`)
-    }
-  }
-  lines.push('Verified checks:')
-  for (const item of input.evidence) {
-    lines.push(
-      `- ${item.sourceId} with ${JSON.stringify(item.args)} -> ${item.rowCount} rows (fields: ${item.fields.join(', ')})`,
-    )
-  }
-  return { handoff: true, message: lines.join('\n') }
-}
-
-/** Deterministic folder fingerprint from file paths and sizes (pure, for freshness checks). */
-export function folderFingerprint(files: readonly FolderFile[]): string {
-  return [...files]
-    .sort((a, b) => a.path.localeCompare(b.path))
-    .map((f) => `${f.path}:${f.size}`)
-    .join('|')
-}
-
-/**
- * Extracts verified row count and observed field names from `sourceOutput` text returned by
- * `run_source`, failing closed (0 rows / empty fields) on error prose, missing keys, or empty data.
- */
-export function parseVerifiedSourceOutput(output: string): { rowCount: number; fields: string[] } {
-  const trimmed = output.trim()
-  if (!trimmed) return { rowCount: 0, fields: [] }
-  const lines = trimmed.split('\n')
-  let rowCount = 0
-  let body = trimmed
-  const last = lines[lines.length - 1]?.trim() ?? ''
-  if (last.startsWith('{') && last.includes('"rowCount"')) {
-    try {
-      const meta = JSON.parse(last) as { rowCount?: unknown }
-      if (typeof meta.rowCount === 'number' && Number.isFinite(meta.rowCount)) {
-        rowCount = meta.rowCount
-        body = lines.slice(0, -1).join('\n').trim()
-      }
-    } catch {
-      // Fall through to body parsing.
-    }
-  }
-  try {
-    const parsed: unknown = JSON.parse(body)
-    if (Array.isArray(parsed)) {
-      const first = parsed[0]
-      const fields =
-        typeof first === 'object' && first !== null && !Array.isArray(first)
-          ? Object.keys(first as Record<string, unknown>)
-          : []
-      return { rowCount: rowCount > 0 ? rowCount : parsed.length, fields }
-    }
-    if (typeof parsed === 'object' && parsed !== null) {
-      const rec = parsed as { columns?: unknown; rows?: unknown }
-      if (Array.isArray(rec.columns) && rec.columns.every((c) => typeof c === 'string')) {
-        const count = rowCount > 0 ? rowCount : Array.isArray(rec.rows) ? rec.rows.length : 0
-        return { rowCount: count, fields: rec.columns }
-      }
-      if (Array.isArray(rec.rows) && rec.rows.length > 0) {
-        const first = rec.rows[0]
-        const fields =
-          typeof first === 'object' && first !== null && !Array.isArray(first)
-            ? Object.keys(first as Record<string, unknown>)
-            : []
-        return { rowCount: rowCount > 0 ? rowCount : rec.rows.length, fields }
-      }
-    }
-  } catch {
-    // Non-JSON or truncated table output: fail closed so normal reporting runs.
-  }
-  return { rowCount: 0, fields: [] }
-}
-
-function utf8Bytes(text: string): number {
-  return new TextEncoder().encode(text).length
+  return { run: true, source: spec.source, input: spec.input }
 }

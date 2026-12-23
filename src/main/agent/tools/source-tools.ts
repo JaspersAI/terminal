@@ -191,6 +191,7 @@ export function createSourceTools(deps: SourceToolsDeps): Tool[] {
         }
         // Central's direct read calls are capped at 5 seconds; confirmed writes and multi-step uploads get 30 seconds.
         const isWrite = Boolean(source.def.writes || source.def.confirm)
+        const isBuilder = !ask
         const capMs = loop === undefined && !unread ? (isWrite ? 30_000 : 5_000) : null
         const fastCap = capMs !== null ? AbortSignal.timeout(capMs) : null
         const callSignal = fastCap && signal ? AbortSignal.any([signal, fastCap]) : (fastCap ?? signal)
@@ -200,7 +201,7 @@ export function createSourceTools(deps: SourceToolsDeps): Tool[] {
           result = await deps.runSource(source.id, args, {
             workspaceId,
             signal: callSignal,
-            ...(page || unread || isWrite ? { fresh: true } : {}),
+            ...(page || unread || isWrite || isBuilder ? { fresh: true } : {}),
             ...(page ? { raw: (raw: unknown) => (answer = raw) } : {}),
           })
         } catch (err) {

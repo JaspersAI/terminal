@@ -143,6 +143,7 @@ export async function request({
         restateOnTimeout,
         abortOnSleep,
         sleeping: isLlmSleeping(),
+        afterToolCall: err instanceof ProviderError && err.afterToolCall,
       })
       if (decision.sleepInterrupted && !isLlmSleeping()) {
         wakeLlm()

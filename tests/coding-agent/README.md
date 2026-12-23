@@ -30,20 +30,20 @@ node --conditions=jaspers-source --disable-warning=MODULE_TYPELESS_PACKAGE_JSON 
 node --conditions=jaspers-source --disable-warning=MODULE_TYPELESS_PACKAGE_JSON \
   tests/coding-agent/bench.ts eye --input /path/to/eye/sessions --out /tmp/eye-summary.json
 
-# 6. Paired comparison of disabled-by-default experiment variants (baseline, grouped-writes, low-effort-writes, verified-handoff, combined)
+# 6. Paired comparison of disabled-by-default experiment variants (baseline, grouped-writes, low-effort-writes, test-on-save, combined)
 node --conditions=jaspers-source --disable-warning=MODULE_TYPELESS_PACKAGE_JSON \
-  tests/coding-agent/bench.ts compare --mode replay --api anthropic --runs 5 --out /tmp/compare-replay.json
+  tests/coding-agent/bench.ts compare --mode replay --provider jaspers --runs 5 --out /tmp/compare-replay.json
 
-# Live paired comparison (supports anthropic, openai, openrouter, google, jaspers, ollama, custom)
+# Live paired comparison (supports jaspers, anthropic, openai, openrouter, google, ollama, custom)
 node --conditions=jaspers-source --disable-warning=MODULE_TYPELESS_PACKAGE_JSON \
-  tests/coding-agent/bench.ts compare --mode live --provider anthropic --runs 5 --out /tmp/compare-anthropic.json
+  tests/coding-agent/bench.ts compare --mode live --provider jaspers --runs 5 --out /tmp/compare-jaspers.json
 ```
 
 ## Opt-In Experiment Flags (Disabled by Default)
 
-- `JASPERS_BUILD_GROUPED_WRITES=1`: bounded grouped `write_file` calls (up to 4 files / 8 KiB, `plugin.tsx` last) for new plugins on verified streaming routes (`anthropic`, `openai-responses`).
+- `JASPERS_BUILD_GROUPED_WRITES=1`: grouped `write_file` calls for new plugins before `plugin.tsx` exists on eligible trial routes (`anthropic`, `openai-responses`, `jaspers`), reordering `plugin.tsx` last and rejecting only malformed JSON arguments before dispatch.
 - `JASPERS_BUILD_LOW_EFFORT_WRITES=1`: low reasoning effort on settled post-approval routine write rounds on cache-safe effort routes (`anthropic`, `openai-responses`).
-- `JASPERS_BUILD_VERIFIED_HANDOFF=1`: structured verified build handoff without an extra prose report round on fresh, verified read-only builds.
+- `JASPERS_BUILD_TEST_ON_SAVE=1`: optional fresh read-only `test: { source, input }` on `write_file` / `edit_file` save so build status and real sample rows return together in one round while the model still inspects the rows.
 
 ## Fixtures
 

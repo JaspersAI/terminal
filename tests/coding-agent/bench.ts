@@ -1,6 +1,6 @@
-// Repeatable coding-agent latency benchmark & stream-gap CLI (TSK-377 & TSK-378).
-// Runs in deterministic `--mode replay` (real prompt, real wire adapter, real esbuild/VM/source
-// verification against local fixtures) or `--mode live` against any configured provider route.
+// Repeatable coding-agent latency benchmark & stream-gap CLI (TSK-377 & TSK-378..382).
+// Drives Terminal's real `createBuilderLoopHooks`, `runSaveTest`, `builderSystem`, wire adapters,
+// and real esbuild/VM/source verification in `--mode replay` or `--mode live`.
 
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
@@ -11,19 +11,11 @@ import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { writeBuildFile, editBuildFile, listFilesSync, type BuildFolder } from '../../src/main/agent/build/folder.ts'
+import { createBuilderLoopHooks, runSaveTest } from '../../src/main/agent/build/hooks.ts'
 import { complete } from '../../src/main/llm/llm.ts'
 import type { ProviderConfig } from '../../src/main/secrets.ts'
-import {
-  DEFAULT_BUILDER_EXPERIMENTS,
-  evaluateVerifiedHandoff,
-  folderFingerprint,
-  resolveBuilderRoundEffort,
-  shouldEnableGroupedWrites,
-  validateGroupedWriteCalls,
-  type BuilderExperiments,
-  type VerifiedSourceEvidence,
-} from '../../src/shared/agent/build/experiments.ts'
-import { builderRound, builderSystem } from '../../src/shared/agent/build/prompt.ts'
+import { DEFAULT_BUILDER_EXPERIMENTS, type BuilderExperiments } from '../../src/shared/agent/build/experiments.ts'
+import { builderRound } from '../../src/shared/agent/build/prompt.ts'
 import type { Effort, ToolCall, ToolDefinition, Turn } from '../../src/shared/llm/llm.ts'
 import { findProvider, type LlmApi, type Provider } from '../../src/shared/llm/providers.ts'
 import type { PluginInfo } from '../../src/shared/state.ts'
@@ -58,117 +50,236 @@ export function currentGitSha(): string {
   }
 }
 
-const BUILDER_TOOLS: ToolDefinition[] = [
-  {
-    name: 'fetch_page',
-    description: 'Reads a web page as text.',
-    parameters: { type: 'object', properties: { url: { type: 'string' } }, required: ['url'] },
-  },
-  {
-    name: 'install_plugin',
-    description: 'Requests approval and opens the live plugin folder.',
-    parameters: {
-      type: 'object',
-      properties: {
-        purpose: { type: 'string' },
-        hosts: { type: 'array', items: { type: 'string' } },
+function makeBuilderTools(testOnSave: boolean): ToolDefinition[] {
+  const testProp = testOnSave
+    ? {
+        test: {
+          type: 'object',
+          description: 'Optional fresh read-only sample test to run right after rebuild.',
+          properties: {
+            source: { type: 'string' },
+            input: { type: 'object' },
+          },
+          required: ['source'],
+        },
+      }
+    : {}
+  return [
+    {
+      name: 'fetch_page',
+      description: 'Reads a web page as text.',
+      parameters: { type: 'object', properties: { url: { type: 'string' } }, required: ['url'] },
+    },
+    {
+      name: 'install_plugin',
+      description: 'Requests approval and opens the live plugin folder.',
+      parameters: {
+        type: 'object',
+        properties: {
+          purpose: { type: 'string' },
+          hosts: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['purpose'],
       },
-      required: ['purpose'],
     },
-  },
-  {
-    name: 'write_file',
-    description: 'Writes one file of the plugin folder whole.',
-    parameters: {
-      type: 'object',
-      properties: { path: { type: 'string' }, content: { type: 'string' } },
-      required: ['path', 'content'],
+    {
+      name: 'write_file',
+      description: 'Writes one file of the plugin folder whole.',
+      parameters: {
+        type: 'object',
+        properties: { path: { type: 'string' }, content: { type: 'string' }, ...testProp },
+        required: ['path', 'content'],
+      },
     },
-  },
-  {
-    name: 'edit_file',
-    description: 'Replaces one passage of a file.',
-    parameters: {
-      type: 'object',
-      properties: { path: { type: 'string' }, old: { type: 'string' }, new: { type: 'string' } },
-      required: ['path', 'old', 'new'],
+    {
+      name: 'edit_file',
+      description: 'Replaces one passage of a file.',
+      parameters: {
+        type: 'object',
+        properties: { path: { type: 'string' }, old: { type: 'string' }, new: { type: 'string' }, ...testProp },
+        required: ['path', 'old', 'new'],
+      },
     },
-  },
-  {
-    name: 'run_source',
-    description: 'Runs a registered plugin source with sample arguments.',
-    parameters: {
-      type: 'object',
-      properties: { source: { type: 'string' }, input: { type: 'object' } },
-      required: ['source'],
+    {
+      name: 'run_source',
+      description: 'Runs a registered plugin source with sample arguments.',
+      parameters: {
+        type: 'object',
+        properties: { source: { type: 'string' }, input: { type: 'object' } },
+        required: ['source'],
+      },
     },
-  },
-]
+  ]
+}
 
-export type BenchVariant = 'baseline' | 'grouped-writes' | 'low-effort-writes' | 'verified-handoff' | 'combined'
+export type BenchVariant = 'baseline' | 'grouped-writes' | 'low-effort-writes' | 'test-on-save' | 'combined'
 
 export function experimentsForVariant(variant: BenchVariant): BuilderExperiments {
   switch (variant) {
     case 'baseline':
       return { ...DEFAULT_BUILDER_EXPERIMENTS }
     case 'grouped-writes':
-      return { groupedWrites: true, lowEffortWrites: false, verifiedHandoff: false }
+      return { groupedWrites: true, lowEffortWrites: false, testOnSave: false }
     case 'low-effort-writes':
-      return { groupedWrites: false, lowEffortWrites: true, verifiedHandoff: false }
-    case 'verified-handoff':
-      return { groupedWrites: false, lowEffortWrites: false, verifiedHandoff: true }
+      return { groupedWrites: false, lowEffortWrites: true, testOnSave: false }
+    case 'test-on-save':
+      return { groupedWrites: false, lowEffortWrites: false, testOnSave: true }
     case 'combined':
-      return { groupedWrites: true, lowEffortWrites: true, verifiedHandoff: true }
+      return { groupedWrites: true, lowEffortWrites: true, testOnSave: true }
   }
 }
 
-interface ScriptedTurn {
+interface ReplayTurn {
   text?: string
   toolCalls?: Array<{ name: string; input: Record<string, unknown> }>
 }
 
-/** Builds the deterministic procedure script for each benchmark fixture (single-file or grouped writes). */
-function scriptedRoundsFor(fixture: BenchmarkFixture, server: FixtureServer, groupedWrites = false): ScriptedTurn[] {
+/**
+ * Prompt-reactive replay model: inspects the actual system prompt & tool schema sent by Terminal's
+ * real `createBuilderLoopHooks` on EACH round so broken gates cannot be masked by hardcoded scripts.
+ */
+function createPromptReactiveReplay(
+  fixture: BenchmarkFixture,
+  server: FixtureServer,
+): (bodyText: string) => ReplayTurn {
   const files = fixture.files(server.baseUrl)
-  const writeTurns: ScriptedTurn[] = groupedWrites
-    ? [{ toolCalls: files.map((f) => ({ name: 'write_file', input: { path: f.path, content: f.content } })) }]
-    : files.map((f) => ({ toolCalls: [{ name: 'write_file', input: { path: f.path, content: f.content } }] }))
+  let step = 0
+  let fileIdx = 0
+  let testedOnSave = false
 
-  if (fixture.workflow === 'known-api-feed-table') {
-    return [
-      { toolCalls: [{ name: 'install_plugin', input: { purpose: 'Rates feed and table', hosts: [server.host] } }] },
-      ...writeTurns,
-      { toolCalls: [{ name: 'run_source', input: { source: fixture.testSource, input: fixture.testArgs } }] },
-      {
+  return (bodyText: string): ReplayTurn => {
+    const allowsGrouped = bodyText.includes('group the write_file calls into one response')
+    const allowsTestOnSave = bodyText.includes('Optional fresh read-only sample test')
+    const testPayload = { source: fixture.testSource, input: fixture.testArgs }
+
+    if (fixture.workflow === 'known-api-feed-table') {
+      if (step === 0) {
+        step++
+        return {
+          toolCalls: [{ name: 'install_plugin', input: { purpose: 'Rates feed and table', hosts: [server.host] } }],
+        }
+      }
+      if (fileIdx < files.length) {
+        if (allowsGrouped && fileIdx === 0) {
+          fileIdx = files.length
+          testedOnSave = allowsTestOnSave
+          return {
+            toolCalls: files.map((f, idx) => ({
+              name: 'write_file',
+              input: {
+                path: f.path,
+                content: f.content,
+                ...(allowsTestOnSave && idx === files.length - 1 ? { test: testPayload } : {}),
+              },
+            })),
+          }
+        }
+        const f = files[fileIdx++]!
+        const isLast = fileIdx === files.length
+        if (isLast && allowsTestOnSave) testedOnSave = true
+        return {
+          toolCalls: [
+            {
+              name: 'write_file',
+              input: { path: f.path, content: f.content, ...(isLast && allowsTestOnSave ? { test: testPayload } : {}) },
+            },
+          ],
+        }
+      }
+      if (!testedOnSave) {
+        testedOnSave = true
+        return { toolCalls: [{ name: 'run_source', input: testPayload }] }
+      }
+      return {
         text: `Built ${fixture.pluginId}. Source ${fixture.testSource} verified with sample rows. View ${fixture.pluginId}/table ready.`,
-      },
-    ]
-  }
-  if (fixture.workflow === 'unknown-api-discovery') {
-    return [
-      { toolCalls: [{ name: 'fetch_page', input: { url: `${server.baseUrl}/docs/rates` } }] },
-      { toolCalls: [{ name: 'fetch_page', input: { url: `${server.baseUrl}/docs/rates.md` } }] },
-      { toolCalls: [{ name: 'install_plugin', input: { purpose: 'Discovered rates feed', hosts: [server.host] } }] },
-      ...writeTurns,
-      { toolCalls: [{ name: 'run_source', input: { source: fixture.testSource, input: fixture.testArgs } }] },
-      {
+      }
+    }
+
+    if (fixture.workflow === 'unknown-api-discovery') {
+      if (step === 0) {
+        step++
+        return { toolCalls: [{ name: 'fetch_page', input: { url: `${server.baseUrl}/docs/rates` } }] }
+      }
+      if (step === 1) {
+        step++
+        return { toolCalls: [{ name: 'fetch_page', input: { url: `${server.baseUrl}/docs/rates.md` } }] }
+      }
+      if (step === 2) {
+        step++
+        return {
+          toolCalls: [{ name: 'install_plugin', input: { purpose: 'Discovered rates feed', hosts: [server.host] } }],
+        }
+      }
+      if (fileIdx < files.length) {
+        if (allowsGrouped && fileIdx === 0) {
+          fileIdx = files.length
+          testedOnSave = allowsTestOnSave
+          return {
+            toolCalls: files.map((f, idx) => ({
+              name: 'write_file',
+              input: {
+                path: f.path,
+                content: f.content,
+                ...(allowsTestOnSave && idx === files.length - 1 ? { test: testPayload } : {}),
+              },
+            })),
+          }
+        }
+        const f = files[fileIdx++]!
+        const isLast = fileIdx === files.length
+        if (isLast && allowsTestOnSave) testedOnSave = true
+        return {
+          toolCalls: [
+            {
+              name: 'write_file',
+              input: { path: f.path, content: f.content, ...(isLast && allowsTestOnSave ? { test: testPayload } : {}) },
+            },
+          ],
+        }
+      }
+      if (!testedOnSave) {
+        testedOnSave = true
+        return { toolCalls: [{ name: 'run_source', input: testPayload }] }
+      }
+      return {
         text: `Discovered ${server.baseUrl}/docs/rates.md and built ${fixture.pluginId}. Source ${fixture.testSource} verified.`,
-      },
-    ]
+      }
+    }
+
+    // live-edit-repair: deliberate failing edit -> build error -> repair edit (+ optional test-on-save) -> report
+    const edit = fixture.brokenEdit!
+    if (step === 0) {
+      step++
+      return { toolCalls: [{ name: 'edit_file', input: { path: edit.path, old: edit.old, new: edit.badNew } }] }
+    }
+    if (step === 1) {
+      step++
+      if (allowsTestOnSave) testedOnSave = true
+      return {
+        toolCalls: [
+          {
+            name: 'edit_file',
+            input: {
+              path: edit.path,
+              old: edit.badNew,
+              new: edit.fixedNew,
+              ...(allowsTestOnSave ? { test: testPayload } : {}),
+            },
+          },
+        ],
+      }
+    }
+    if (!testedOnSave) {
+      testedOnSave = true
+      return { toolCalls: [{ name: 'run_source', input: testPayload }] }
+    }
+    return { text: `Repaired and verified ${fixture.pluginId} with spreadBps field.` }
   }
-  // live-edit-repair: deliberate failing edit -> automatic build error -> repair edit -> run_source -> report
-  const edit = fixture.brokenEdit!
-  return [
-    { toolCalls: [{ name: 'edit_file', input: { path: edit.path, old: edit.old, new: edit.badNew } }] },
-    { toolCalls: [{ name: 'edit_file', input: { path: edit.path, old: edit.badNew, new: edit.fixedNew } }] },
-    { toolCalls: [{ name: 'run_source', input: { source: fixture.testSource, input: fixture.testArgs } }] },
-    { text: `Repaired and verified ${fixture.pluginId} with spreadBps field.` },
-  ]
 }
 
-/** Starts a local mock SSE server (OpenAI Chat Completions or Anthropic Messages) replaying one scripted turn per request. */
-async function startScriptedLlmServer(
-  turns: readonly ScriptedTurn[],
+/** Starts a local mock SSE server (OpenAI Chat Completions or Anthropic Messages) driven by `nextTurn(bodyText)`. */
+async function startReplayLlmServer(
+  nextTurn: (bodyText: string) => ReplayTurn,
   api: LlmApi = 'openai',
 ): Promise<{
   baseUrl: string
@@ -181,7 +292,7 @@ async function startScriptedLlmServer(
     req.on('end', () => {
       const bodyText = Buffer.concat(chunks).toString('utf8')
       const reqTokens = Math.max(1, Math.ceil(Buffer.byteLength(bodyText, 'utf8') / 4))
-      const turn = turns[Math.min(cursor, turns.length - 1)] ?? { text: 'Done.' }
+      const turn = nextTurn(bodyText)
       const isWarmTurn = cursor > 0
       cursor++
 
@@ -323,11 +434,11 @@ async function runSingleFixture(options: {
   const bundleOutDir = path.join(tmpRoot, 'cache', fixture.pluginId)
   await fsp.mkdir(pluginDir, { recursive: true })
 
-  let live = fixture.workflow === 'live-edit-repair'
+  const startedLive = fixture.workflow === 'live-edit-repair'
+  let live = startedLive
   let buildVersion = live ? 1 : 0
   const pluginState: { status: PluginInfo['status'] | undefined } = { status: live ? 'ready' : undefined }
   if (live) {
-    // Seed existing live plugin files before the live edit begins.
     for (const file of fixture.files(fixtureServer.baseUrl)) {
       await writeBuildFile({ id: fixture.pluginId, live: true, dir: pluginDir }, file.path, file.content)
     }
@@ -336,9 +447,6 @@ async function runSingleFixture(options: {
   let repairs = 0
   let timedOut = false
   let failureOrigin: FailureOrigin = 'none'
-  let groupedFellBack = false
-  let lastWriteBuildVersion = buildVersion
-  let lastWriteStamp = folderFingerprint(listFilesSync({ id: fixture.pluginId, live, dir: pluginDir }))
   let correctness: RunRecord['correctness'] = {
     bundled: false,
     evaluated: false,
@@ -348,30 +456,34 @@ async function runSingleFixture(options: {
   }
 
   try {
-    // Stage 1: Parent submit + Hub lookup (no match -> hand off to build_plugin)
     await tracker.measure('hub_lookup', async () => {
       await new Promise((r) => setTimeout(r, mode === 'replay' ? 2 : 0))
     })
 
-    const reference = loadRealReference()
-    const groupedEnabled = shouldEnableGroupedWrites({
-      experiments,
-      provider: config.provider,
-      live,
-      fellBack: groupedFellBack,
-    })
-    const system = builderSystem(reference, {
-      request: fixture.prompt(fixtureServer.baseUrl),
-      id: fixture.pluginId,
-      taken: [],
-      search: false,
-      platform: process.platform,
-      live,
-      begun: false,
-      built: [],
-      groupedWrites: groupedEnabled,
-    })
-    const systemBytes = system.reduce((sum, s) => sum + Buffer.byteLength(s, 'utf8'), 0)
+    const folder = (): BuildFolder => ({ id: fixture.pluginId, live, dir: pluginDir })
+    const pluginSnapshot = (): PluginInfo | undefined =>
+      pluginState.status
+        ? {
+            id: fixture.pluginId,
+            dir: pluginDir,
+            status: pluginState.status,
+            version: buildVersion,
+            sources: [fixture.testSource],
+            views: fixture.expectedView ? [`${fixture.pluginId}/${fixture.expectedView}`] : [],
+            errors: pluginState.status === 'error' ? ['build error'] : [],
+            capabilities: [],
+            frames: [],
+            secrets: [],
+            connections: [],
+            skills: [],
+            host: 'ready',
+            jobs: [],
+            usage: { calls: 0, input: 0, output: 0 },
+            origin: 'built',
+            install: null,
+            built: null,
+          }
+        : undefined
 
     const history: Turn[] = [
       {
@@ -384,37 +496,54 @@ async function runSingleFixture(options: {
       },
     ]
 
-    const folder = (): BuildFolder => ({ id: fixture.pluginId, live, dir: pluginDir })
+    // Drive Terminal's EXACT production builder hooks (same module `build.ts` uses).
+    const hooks = createBuilderLoopHooks({
+      experiments,
+      provider: config.provider,
+      defaultEffort: 'medium',
+      reference: loadRealReference(),
+      request: fixture.prompt(fixtureServer.baseUrl),
+      history,
+      startedLive,
+      isLive: () => live,
+      hasEntry: () => fs.existsSync(path.join(pluginDir, 'plugin.tsx')),
+      listFiles: () => listFilesSync(folder()),
+      pluginInfo: pluginSnapshot,
+      runContext: () => ({
+        request: fixture.prompt(fixtureServer.baseUrl),
+        id: fixture.pluginId,
+        taken: [],
+        search: false,
+        platform: process.platform,
+        live,
+        begun: false,
+        built: [],
+      }),
+    })
+
+    const tools = makeBuilderTools(experiments.testOnSave)
     let sawBuildFailure = false
     const maxRounds = 12
 
     for (let round = 1; round <= maxRounds; round++) {
+      const system = hooks.system()
+      const systemBytes = system.reduce((sum, s) => sum + Buffer.byteLength(s, 'utf8'), 0)
       const requestBytes = systemBytes + Buffer.byteLength(JSON.stringify(history), 'utf8')
       const observer = createObservedFetch(config.provider.api, config.fetch)
       const observedConfig: ProviderConfig<'llm'> = { ...config, fetch: observer.fetch }
-      const roundEffort: Effort =
-        resolveBuilderRoundEffort({
-          experiments,
-          provider: config.provider,
-          defaultEffort: 'medium',
-          explicitEffort: false,
-          live,
-          request: fixture.prompt(fixtureServer.baseUrl),
-          history,
-          pluginStatus: pluginState.status,
-          hasEntry: fs.existsSync(path.join(pluginDir, 'plugin.tsx')),
-        }) ?? 'medium'
+      const roundEffort: Effort = hooks.roundEffort() ?? 'medium'
 
       const roundStart = tracker.elapsed()
       let reply
       try {
-        reply = await complete(observedConfig, system, history, BUILDER_TOOLS, {
+        reply = await complete(observedConfig, system, history, tools, {
           stream: true,
           loop: true,
           maxTokens: 16_000,
           effort: roundEffort,
         })
       } catch (err) {
+        hooks.onTimeoutOrCut()
         const elapsedMs = tracker.elapsed() - roundStart
         tracker.record('builder_llm', roundStart, tracker.elapsed(), { round, attempt: 0 })
         const msg = err instanceof Error ? err.message : String(err)
@@ -465,21 +594,21 @@ async function runSingleFixture(options: {
         toolCallCount: reply.toolCalls.length,
       })
 
-      if (reply.toolCalls.length > 0 && groupedEnabled) {
-        const groupedCheck = validateGroupedWriteCalls(reply.toolCalls)
-        if (!groupedCheck.ok) {
-          groupedFellBack = true
+      let calls = reply.toolCalls
+      if (calls.length > 0) {
+        const guarded = hooks.beforeCalls(calls)
+        if (guarded && 'reject' in guarded) {
           failureOrigin = 'malformed_args'
           break
         }
+        if (guarded && 'calls' in guarded) calls = guarded.calls
       }
 
-      history.push({ role: 'assistant', text: reply.text, toolCalls: reply.toolCalls, raw: reply.raw })
-      if (reply.toolCalls.length === 0) break
+      history.push({ role: 'assistant', text: reply.text, toolCalls: calls, raw: reply.raw })
+      if (calls.length === 0) break
 
       const results = []
-      const roundEvidence: VerifiedSourceEvidence[] = []
-      for (const call of reply.toolCalls) {
+      for (const call of calls) {
         const res = await executeBenchTool(call, {
           folder,
           setLive: () => {
@@ -489,6 +618,8 @@ async function runSingleFixture(options: {
           fixture,
           tracker,
           approvalDelayMs,
+          testOnSave: experiments.testOnSave,
+          pluginSnapshot,
           onBuildError: () => {
             sawBuildFailure = true
             pluginState.status = 'error'
@@ -496,8 +627,6 @@ async function runSingleFixture(options: {
           onBuildReady: () => {
             buildVersion++
             pluginState.status = 'ready'
-            lastWriteBuildVersion = buildVersion
-            lastWriteStamp = folderFingerprint(listFilesSync(folder()))
           },
           onRepairSuccess: () => {
             if (sawBuildFailure) {
@@ -505,83 +634,17 @@ async function runSingleFixture(options: {
               sawBuildFailure = false
             }
           },
-          onVerifiedSource: (rowCount) => {
-            const rawInput = call.input.input
-            const args =
-              typeof rawInput === 'object' && rawInput !== null && !Array.isArray(rawInput)
-                ? (rawInput as Record<string, unknown>)
-                : {}
-            roundEvidence.push({
-              sourceId: String(call.input.source ?? ''),
-              args,
-              rowCount,
-              fields: fixture.expectedFields,
-              writes: false,
-              confirm: false,
-              isError: false,
-              verifiedAtBuildVersion: buildVersion,
-              folderStampAtVerify: folderFingerprint(listFilesSync(folder())),
-            })
-          },
         })
         results.push(res)
       }
+      hooks.afterCalls({ calls, results })
       history.push({
         role: 'tool',
         results,
         context: builderRound('(updated)', `${fixture.pluginId}: ${live ? 'ready' : 'not installed yet'}`),
       })
-
-      if (experiments.verifiedHandoff) {
-        const currentStamp = folderFingerprint(listFilesSync(folder()))
-        const statusNow: PluginInfo['status'] = pluginState.status ?? 'ready'
-        const pluginSnapshot: PluginInfo = {
-          id: fixture.pluginId,
-          dir: pluginDir,
-          status: statusNow,
-          version: buildVersion,
-          sources: [fixture.testSource],
-          views: fixture.expectedView ? [`${fixture.pluginId}/${fixture.expectedView}`] : [],
-          errors: statusNow === 'error' ? ['build error'] : [],
-          capabilities: [],
-          frames: [],
-          secrets: [],
-          connections: [],
-          skills: [],
-          host: 'ready',
-          jobs: [],
-          usage: { calls: 0, input: 0, output: 0 },
-          origin: 'built',
-          install: null,
-          built: null,
-        }
-        const handoff = evaluateVerifiedHandoff({
-          enabled: true,
-          pluginId: fixture.pluginId,
-          plugin: pluginSnapshot,
-          calls: reply.toolCalls,
-          results,
-          joinedUserTurns: 0,
-          aborted: false,
-          lastWriteBuildVersion,
-          currentFolderStamp: currentStamp === lastWriteStamp ? currentStamp : `${currentStamp}:changed`,
-          evidence: roundEvidence,
-          declaredSources: [{ id: fixture.testSource, params: Object.keys(fixture.testArgs) }],
-          declaredViews: fixture.expectedView
-            ? [
-                {
-                  id: `${fixture.pluginId}/${fixture.expectedView}`,
-                  title: 'Rates',
-                  renders: [fixture.testSource],
-                },
-              ]
-            : [],
-        })
-        if (handoff.handoff) break
-      }
     }
 
-    // Final fixture verification + simulated parent placement/render check
     const check = await tracker.measure('first_render', () => verifyPluginFixture(pluginDir, bundleOutDir, fixture))
     correctness = {
       bundled: check.bundled,
@@ -644,10 +707,11 @@ async function executeBenchTool(
     fixture: BenchmarkFixture
     tracker: SpanTracker
     approvalDelayMs: number
+    testOnSave: boolean
+    pluginSnapshot: () => PluginInfo | undefined
     onBuildError: () => void
     onBuildReady: () => void
     onRepairSuccess: () => void
-    onVerifiedSource: (rowCount: number) => void
   },
 ): Promise<{ callId: string; output: string; isError: boolean }> {
   try {
@@ -696,11 +760,26 @@ async function executeBenchTool(
         }
         deps.onBuildReady()
         deps.onRepairSuccess()
-        return {
-          callId: call.id,
-          output: `Saved ${written.path}. ${deps.fixture.pluginId}: ready (${check.details.join(', ')})`,
-          isError: false,
+        let reply = `Saved ${written.path}. ${deps.fixture.pluginId}: ready (${check.details.join(', ')})`
+        if (deps.testOnSave && call.input.test !== undefined) {
+          const tested = await deps.tracker.measure('source_verify', () =>
+            runSaveTest({
+              pluginId: deps.fixture.pluginId,
+              plugin: deps.pluginSnapshot(),
+              rawTest: call.input.test,
+              lookupSource: (sourceId) => ({
+                exists: sourceId === deps.fixture.testSource,
+                writes: false,
+                confirm: false,
+                connection: null,
+              }),
+              runFreshSource: async () =>
+                `Source ${deps.fixture.testSource} returned ${check.rowCount} valid rows (fields: ${deps.fixture.expectedFields.join(', ')}).`,
+            }),
+          )
+          if (tested) reply += `\n${tested}`
         }
+        return { callId: call.id, output: reply, isError: false }
       }
       return { callId: call.id, output: `Wrote ${written.path} (${written.size} B).`, isError: false }
     }
@@ -709,7 +788,6 @@ async function executeBenchTool(
       const check = await deps.tracker.measure('source_verify', () =>
         verifyPluginFixture(deps.folder().dir, deps.bundleOutDir, deps.fixture),
       )
-      if (check.sourceVerified) deps.onVerifiedSource(check.rowCount)
       return {
         callId: call.id,
         output: check.sourceVerified
@@ -736,37 +814,23 @@ export interface BaselineReport {
   runs: RunRecord[]
 }
 
-/** Runs the repeatable TSK-377 baseline benchmark in deterministic replay mode across all 3 fixtures. */
+/** Runs the repeatable TSK-377 baseline benchmark in prompt-reactive replay mode across all 3 fixtures. */
 export async function runBaselineReplay(
   runsPerFixture = 3,
   variant: BenchVariant = 'baseline',
-  api: LlmApi = 'openai',
+  providerId: 'anthropic' | 'jaspers' | 'ollama' = 'jaspers',
 ): Promise<BaselineReport> {
   const pinnedSha = currentGitSha()
   const fixtureServer = await startFixtureServer()
   const experiments = experimentsForVariant(variant)
+  const baseProvider = findProvider('llm', providerId)!
   const runs: RunRecord[] = []
   try {
     for (const fixture of BENCHMARK_FIXTURES) {
       for (let i = 0; i < runsPerFixture; i++) {
-        const provider: Provider<LlmApi> = {
-          id: `replay-${api}`,
-          name: `Replay (${api})`,
-          hint: '',
-          api,
-          baseUrl: '',
-          model: api === 'anthropic' ? 'replay-anthropic' : 'replay-main',
-          tokenRequired: false,
-        }
-        const groupedForFixture = shouldEnableGroupedWrites({
-          experiments,
-          provider,
-          live: fixture.workflow === 'live-edit-repair',
-          fellBack: false,
-        })
-        const llm = await startScriptedLlmServer(scriptedRoundsFor(fixture, fixtureServer, groupedForFixture), api)
+        const llm = await startReplayLlmServer(createPromptReactiveReplay(fixture, fixtureServer), baseProvider.api)
         try {
-          provider.baseUrl = llm.baseUrl
+          const provider: Provider<LlmApi> = { ...baseProvider, baseUrl: llm.baseUrl, tokenRequired: false }
           const config: ProviderConfig<'llm'> = {
             provider,
             baseUrl: llm.baseUrl,
@@ -817,25 +881,25 @@ export async function runBaselineReplay(
 export interface VariantComparisonReport {
   pinnedSha: string
   mode: 'replay' | 'live'
-  api: LlmApi
+  providerId: string
   generatedAt: string
   variants: Record<BenchVariant, BaselineReport>
 }
 
-/** Runs paired replay comparisons for baseline, each isolated TSK-379/380/381 variant, and combined (TSK-382). */
+/** Runs paired prompt-reactive replay comparisons for baseline, TSK-379/380/381 variants, and combined (TSK-382). */
 export async function runVariantComparisonReplay(
   runsPerFixture = 2,
-  api: LlmApi = 'anthropic',
+  providerId: 'anthropic' | 'jaspers' | 'ollama' = 'anthropic',
 ): Promise<VariantComparisonReport> {
-  const variants: BenchVariant[] = ['baseline', 'grouped-writes', 'low-effort-writes', 'verified-handoff', 'combined']
+  const variants: BenchVariant[] = ['baseline', 'grouped-writes', 'low-effort-writes', 'test-on-save', 'combined']
   const out = {} as Record<BenchVariant, BaselineReport>
   for (const variant of variants) {
-    out[variant] = await runBaselineReplay(runsPerFixture, variant, api)
+    out[variant] = await runBaselineReplay(runsPerFixture, variant, providerId)
   }
   return {
     pinnedSha: currentGitSha(),
     mode: 'replay',
-    api,
+    providerId,
     generatedAt: new Date().toISOString(),
     variants: out,
   }
@@ -869,10 +933,11 @@ function resolveLiveConfig(
     providerId === 'ollama' ? (process.env['OLLAMA_BASE_URL'] ?? provider.baseUrl) : provider.baseUrl
   const baseUrl = baseUrlOverride || defaultBaseUrl
   if (!baseUrl) throw new Error(`Pass --base-url for live provider "${providerId}".`)
+  const defaultModel = providerId === 'jaspers' ? 'code' : provider.model
   return {
     provider,
     baseUrl,
-    model: modelOverride || provider.model,
+    model: modelOverride || defaultModel,
     token,
     fetch,
   }
@@ -884,8 +949,9 @@ function argValue(args: readonly string[], flag: string): string | undefined {
 }
 
 function parseVariant(raw: string | undefined): BenchVariant {
-  const valid: BenchVariant[] = ['baseline', 'grouped-writes', 'low-effort-writes', 'verified-handoff', 'combined']
   if (!raw) return 'baseline'
+  if (raw === 'verified-handoff') return 'test-on-save'
+  const valid: BenchVariant[] = ['baseline', 'grouped-writes', 'low-effort-writes', 'test-on-save', 'combined']
   if ((valid as string[]).includes(raw)) return raw as BenchVariant
   throw new Error(`Unknown --variant "${raw}". Expected ${valid.join(' | ')}.`)
 }
@@ -900,13 +966,13 @@ async function main(): Promise<void> {
   if (cmd === 'baseline') {
     const runsPerFixture = Math.max(1, Number(argValue(args, '--runs') ?? '3') || 3)
     if (mode === 'replay') {
-      const api = (argValue(args, '--api') as LlmApi | undefined) ?? 'openai'
-      const report = await runBaselineReplay(runsPerFixture, variant, api)
+      const providerId = (argValue(args, '--provider') as 'anthropic' | 'jaspers' | 'ollama' | undefined) ?? 'jaspers'
+      const report = await runBaselineReplay(runsPerFixture, variant, providerId)
       if (outPath) await fsp.writeFile(outPath, JSON.stringify(report, null, 2))
       console.log(JSON.stringify(report, null, 2))
       return
     }
-    const providerId = argValue(args, '--provider') ?? 'anthropic'
+    const providerId = argValue(args, '--provider') ?? 'jaspers'
     const config = resolveLiveConfig(providerId, argValue(args, '--model'), argValue(args, '--base-url'))
     const pinnedSha = currentGitSha()
     const fixtureServer = await startFixtureServer()
@@ -954,23 +1020,22 @@ async function main(): Promise<void> {
   if (cmd === 'compare') {
     const runsPerFixture = Math.max(1, Number(argValue(args, '--runs') ?? '3') || 3)
     if (mode === 'replay') {
-      const api = (argValue(args, '--api') as LlmApi | undefined) ?? 'anthropic'
-      const report = await runVariantComparisonReplay(runsPerFixture, api)
+      const providerId = (argValue(args, '--provider') as 'anthropic' | 'jaspers' | 'ollama' | undefined) ?? 'anthropic'
+      const report = await runVariantComparisonReplay(runsPerFixture, providerId)
       if (outPath) await fsp.writeFile(outPath, JSON.stringify(report, null, 2))
       console.log(JSON.stringify(report, null, 2))
       return
     }
-    const providerId = argValue(args, '--provider') ?? 'anthropic'
+    const providerId = argValue(args, '--provider') ?? 'jaspers'
     const config = resolveLiveConfig(providerId, argValue(args, '--model'), argValue(args, '--base-url'))
     const pinnedSha = currentGitSha()
     const fixtureServer = await startFixtureServer()
-    const variants: BenchVariant[] = ['baseline', 'grouped-writes', 'low-effort-writes', 'verified-handoff', 'combined']
+    const variants: BenchVariant[] = ['baseline', 'grouped-writes', 'low-effort-writes', 'test-on-save', 'combined']
     const runsByVariant = Object.fromEntries(variants.map((v) => [v, [] as RunRecord[]])) as Record<
       BenchVariant,
       RunRecord[]
     >
     try {
-      // Alternate arm order across runs to reduce order/cache bias.
       for (const fixture of BENCHMARK_FIXTURES) {
         for (let i = 0; i < runsPerFixture; i++) {
           const ordered = i % 2 === 0 ? variants : [...variants].reverse()
@@ -996,7 +1061,7 @@ async function main(): Promise<void> {
     const report: VariantComparisonReport = {
       pinnedSha,
       mode: 'live',
-      api: config.provider.api,
+      providerId,
       generatedAt: new Date().toISOString(),
       variants: Object.fromEntries(
         variants.map((v) => [
@@ -1030,7 +1095,7 @@ async function main(): Promise<void> {
         ? await runStreamProbeReplayMatrix()
         : await runLiveStreamProbe(
             resolveLiveConfig(
-              argValue(args, '--provider') ?? 'anthropic',
+              argValue(args, '--provider') ?? 'jaspers',
               argValue(args, '--model'),
               argValue(args, '--base-url'),
             ),

@@ -43,8 +43,10 @@ export interface BuildRun {
   built: { id: string; purpose: string }[]
   /** Lessons learned from earlier plugin builds, newest first. */
   memories?: MemoryInfo[]
-  /** Opt-in TSK-379 trial: allow bounded grouped write_file calls for a new plugin on a verified route. */
+  /** Opt-in TSK-379 trial: allow grouped write_file calls for a new plugin before plugin.tsx is written. */
   groupedWrites?: boolean
+  /** Opt-in TSK-381 trial: allow optional fresh read-only `test` on write_file/edit_file save. */
+  testOnSave?: boolean
 }
 
 export const BUILDER_ROLE =
@@ -89,6 +91,15 @@ function shown(path: string, content: string): string {
   return `--- ${path} ---\n${content.trimEnd()}\n`
 }
 
+const GROUPED_STEP_4 =
+  '4. Write the complete files in a single pass with write_file, ending with plugin.tsx last: package.json, any helper or view files (with styles.css when there is a view), and plugin.tsx last. For small new plugins (up to 4 short files, ~8 KB total), you may group the write_file calls into one response after install_plugin is approved, keeping plugin.tsx last; keep large files (past about 150 lines / 6 KB) one per round so buffered tool-call streams do not stall. Write each file complete rather than throwing not written yet shells. Once plugin.tsx is written, each write_file and edit_file save automatically rebuilds the plugin and returns the build validation result (ready or the compiler/validation errors) without a separate check_plugin round.'
+
+const GROUPED_WRITE_RULE =
+  '- write_file writes a file whole; edit_file replaces one passage of a file and leaves the rest as it is. For a small new plugin after install_plugin is approved, you may group up to 4 short write_file calls (~8 KB total) in one round with plugin.tsx last; keep large files (>150 lines) and live edits one file per round, and fix errors with edit_file on one passage at a time. Once installed and plugin.tsx exists, both write_file and edit_file automatically rebuild the plugin and return the build result.'
+
+const TEST_ON_SAVE_STEP_5 =
+  '5. When saving plugin.tsx (or a final live edit) for a read-only source that needs no unset key, you may pass test: { source: "<id>/<name>", input: { ... } } directly on write_file or edit_file so the app runs the source fresh right after rebuild and returns both the build result and the sample rows in the same round. Always read the returned rows (or call run_source in the next round when you did not pass test): verify the fields and values are right, fix the code if not, and report a missing key without asking for its value.'
+
 /** Two blocks: the fixed one, then the run's. */
 export function builderSystem(reference: Reference, run: BuildRun): string[] {
   const templates = reference.templates
@@ -100,10 +111,19 @@ export function builderSystem(reference: Reference, run: BuildRun): string[] {
     )
     .join('\n')
   const types = reference.types.map((file) => shown(file.path, file.content)).join('\n')
+  let procedure = PROCEDURE
+  let rules = BUILDER_RULES
+  if (run.groupedWrites) {
+    procedure = procedure.replace(/^4\. .*$/m, GROUPED_STEP_4)
+    rules = rules.replace(/^- write_file writes a file whole;.*$/m, GROUPED_WRITE_RULE)
+  }
+  if (run.testOnSave) {
+    procedure = procedure.replace(/^5\. .*$/m, TEST_ON_SAVE_STEP_5)
+  }
   const fixed = [
     BUILDER_ROLE,
-    PROCEDURE,
-    BUILDER_RULES,
+    procedure,
+    rules,
     `## Templates\n\n${templates}`,
     `## SDK reference\n\n${reference.sdk.trim()}`,
     `## SDK types\n\n${TYPES_NOTE}\n\n${types}`,
@@ -125,17 +145,12 @@ export function builderSystem(reference: Reference, run: BuildRun): string[] {
         ]
       : []
   const memories = codingMemoryIndex(run.memories ?? [])
-  const grouped =
-    run.groupedWrites && !run.live
-      ? 'Grouped-write trial enabled for this new plugin: after install_plugin is approved, you may emit up to 4 small write_file calls (8 KB total) in one response, always placing plugin.tsx last. Keep large files (>150 lines) one per round; if a grouped reply cuts off or fails, fall back to one file per round from the observed files.'
-      : null
   const dynamic = [
     `The request: ${run.request}`,
     `The plugin id: ${run.id}. ${where}`,
     `Ids already taken: ${run.taken.length > 0 ? run.taken.join(', ') : 'none'}.`,
     ...built,
     ...(memories ? [memories] : []),
-    ...(grouped ? [grouped] : []),
     search,
     `Platform: ${run.platform}.`,
   ].join('\n')
