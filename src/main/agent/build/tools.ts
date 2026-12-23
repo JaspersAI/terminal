@@ -1,20 +1,24 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { describeFolder, sizeText } from '../../../shared/agent/build/files'
+import { sourceOutput } from '../../../shared/agent/history'
 import { isPluginId } from '../../../shared/plugins/id'
 import type { PluginInfo } from '../../../shared/state'
 import { askUser } from '../../actions'
 import { addNotice, dismissNotice } from '../../app/notices'
+import { runSource } from '../../data/sources'
 import { homePluginsRoot, jaspersHome } from '../../home'
 import { readBuildRecordFile } from '../../plugins/build-record'
 import { installPackages } from '../../plugins/packages'
 import { rebuildPlugin } from '../../plugins/plugins'
+import { getSource } from '../../plugins/registry'
 import { getState, subscribe } from '../../state'
 import type { Tool, ToolContext } from '../tools/types'
 import { telling } from '../utils/runs'
 import { webFetchTool, webSearchTool } from '../tools/web'
 import { searchAvailable } from '../web/search'
 import { pluginLine, waitForBuild } from './check'
+import { createSaveHandler } from './hooks'
 import {
   builtFolder,
   editBuildFile,
@@ -42,16 +46,55 @@ export interface BuildSession {
 const watch = { read: getState, subscribe: (listener: () => void) => subscribe(listener) }
 
 /** The builder's file, approval, and build tools, bound to its current folder and the parent run's cancellation. */
-export function builderTools(session: BuildSession, context: ToolContext): Tool[] {
+export function builderTools(
+  session: BuildSession,
+  context: ToolContext,
+  options: { testOnSave?: boolean } = {},
+): Tool[] {
+  const testOnSave = options.testOnSave === true
+  const testParam = testOnSave
+    ? {
+        test: {
+          type: 'object',
+          description:
+            'Optional fresh read-only sample test to run right after the build settles so you receive build status and real rows in one turn.',
+          properties: {
+            source: { type: 'string', description: 'Source id to test: <plugin>/<name>.' },
+            input: { type: 'object', description: 'Sample arguments for the source.', additionalProperties: true },
+          },
+          required: ['source'],
+        },
+      }
+    : {}
   // What the build is waiting on is said under the run that asked for it, as the log has it.
   const tell = telling(context.runId, (line) => console.log(`[build] ${session.id}: ${line}`))
-  /** Adds the rebuild result to a save's reply once the live folder has a plugin entry point. */
-  const afterSave = async (line: string): Promise<string> => {
-    if (!session.folder.live || !fs.existsSync(path.join(session.folder.dir, 'plugin.tsx'))) return line
-    rebuildPlugin(session.id)
-    const info = await waitForBuild(session.id, watch, context.signal)
-    return `${line}\n${describeBuild(info, session.id)}`
-  }
+  const afterSave = createSaveHandler({
+    pluginId: session.id,
+    testOnSave,
+    canBuild: () => session.folder.live && fs.existsSync(path.join(session.folder.dir, 'plugin.tsx')),
+    rebuild: () => rebuildPlugin(session.id),
+    waitForBuild: () => waitForBuild(session.id, watch, context.signal),
+    describeBuild,
+    lookupSource: (sourceId) => {
+      const reg = getSource(sourceId)
+      return {
+        exists: Boolean(reg && !reg.def.internal),
+        writes: Boolean(reg?.def.writes),
+        confirm: Boolean(reg?.def.confirm),
+        noStore: Boolean(reg?.def.noStore),
+        scope: reg?.def.scope,
+        connection: reg?.connection ?? null,
+      }
+    },
+    runFreshSource: async (sourceId, args) => {
+      const result = await runSource(sourceId, args, {
+        workspaceId: context.workspaceId,
+        signal: context.signal,
+        fresh: true,
+      })
+      return sourceOutput(result, { builder: true })
+    },
+  })
   return [
     ...(searchAvailable() ? [searchTool] : []),
     fetchTool,
@@ -93,6 +136,7 @@ export function builderTools(session: BuildSession, context: ToolContext): Tool[
         properties: {
           path: { type: 'string', description: 'Relative to the plugin folder, like plugin.tsx or views/Table.tsx.' },
           content: { type: 'string', description: 'The whole file.' },
+          ...testParam,
         },
         required: ['path', 'content'],
       },
@@ -100,7 +144,7 @@ export function builderTools(session: BuildSession, context: ToolContext): Tool[
       async run(input) {
         refuseEnded(session)
         const written = await writeBuildFile(session.folder, input.path, input.content)
-        return afterSave(`Wrote ${written.path} (${sizeText(written.size)}).`)
+        return afterSave(`Wrote ${written.path} (${sizeText(written.size)}).`, input.test)
       },
     },
     {
@@ -117,6 +161,7 @@ export function builderTools(session: BuildSession, context: ToolContext): Tool[
               'The passage to replace, exactly as it is in the file, spaces and line breaks included, with enough of what is around it to be the only one.',
           },
           new: { type: 'string', description: 'What goes in its place.' },
+          ...testParam,
         },
         required: ['path', 'old', 'new'],
       },
@@ -124,7 +169,7 @@ export function builderTools(session: BuildSession, context: ToolContext): Tool[
       async run(input) {
         refuseEnded(session)
         const edited = await editBuildFile(session.folder, input.path, input.old, input.new)
-        return afterSave(`Edited ${edited.path} (${sizeText(edited.size)}).`)
+        return afterSave(`Edited ${edited.path} (${sizeText(edited.size)}).`, input.test)
       },
     },
     {

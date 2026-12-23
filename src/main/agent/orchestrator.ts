@@ -152,6 +152,7 @@ function run(input: string, ask?: string, composerEffort?: RoutingEffort | null)
       input: effectiveInput,
       ...(effectiveInput !== input ? { shownInput: input } : {}),
       ...(routing ? { routing } : {}),
+      ...(directive.explicit && directive.effort ? { explicitEffort: directive.effort } : {}),
       ask,
       goesOn: centralGoesOn,
       prompt: orchestratorPrompt(workspaceId, []),

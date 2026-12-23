@@ -261,6 +261,7 @@ function runOn(
       manualTask,
       model,
       routing,
+      ...(directive.explicit && directive.effort ? { explicitEffort: directive.effort } : {}),
       ask,
       label: `${loop} `,
       onEscalate: () => {

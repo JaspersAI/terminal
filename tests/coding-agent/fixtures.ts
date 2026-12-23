@@ -469,7 +469,7 @@ export const BENCHMARK_FIXTURES: readonly BenchmarkFixture[] = [
     brokenEdit: {
       path: 'plugin.tsx',
       old: '.map((o) => ({ date: o.date, value: Number(o.value) }))',
-      badNew: '.map((o) => ({ date: o.date, value: Number(o.value), spreadBps: missingHelper(o.spread_bps) }))',
+      badNew: '.map((o) => ({ date: o.date, value: Number(o.value), spreadBps: Number(o.spread_bps',
       fixedNew: '.map((o) => ({ date: o.date, value: Number(o.value), spreadBps: Number(o.spread_bps) }))',
     },
     testSource: 'bench-live/series',

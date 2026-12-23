@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { analyzeEyeLines } from '../../../../tests/coding-agent/eye-analyzer.ts'
-import { runBaselineReplay } from '../../../../tests/coding-agent/bench.ts'
+import { runBaselineReplay, runVariantComparisonReplay } from '../../../../tests/coding-agent/bench.ts'
 import { measurePromptFootprint, buildSyntheticPayloadMatrix } from '../../../../tests/coding-agent/fixtures.ts'
 import {
   mergeIntervals,
@@ -181,4 +181,58 @@ test('Eye JSONL analyzer isolates build_plugin runs and separates approval wait 
   assert.equal(run.hubLookupMs, 200)
   assert.equal(run.cacheReadTokens, 15000)
   assert.equal(run.ttftP50Ms, 350)
+})
+
+test('paired TSK-379/380/381 prompt-reactive replay cuts known-api-feed-table rounds from 7 to 3 on jaspers and anthropic while keeping live edits unbatched and ollama single-file', async () => {
+  const anthropicReport = await runVariantComparisonReplay(1, 'anthropic')
+  const roundsOf = (
+    report: Awaited<ReturnType<typeof runVariantComparisonReplay>>,
+    variant: keyof typeof report.variants,
+    workflow: string,
+  ) => {
+    const run = report.variants[variant].runs.find((r) => r.workflow === workflow)!
+    assert.equal(run.ok, true, `${variant}/${workflow} failed`)
+    return run
+  }
+
+  assert.equal(roundsOf(anthropicReport, 'baseline', 'known-api-feed-table').totals.builderRounds, 7)
+  assert.equal(roundsOf(anthropicReport, 'baseline', 'live-edit-repair').totals.builderRounds, 4)
+
+  // TSK-379 grouped writes stay active after install_plugin (7 -> 4) while live edits stay unbatched (4).
+  assert.equal(roundsOf(anthropicReport, 'grouped-writes', 'known-api-feed-table').totals.builderRounds, 4)
+  assert.equal(roundsOf(anthropicReport, 'grouped-writes', 'live-edit-repair').totals.builderRounds, 4)
+
+  // TSK-380 low-effort writes apply post-approval on routine writes and stay medium on approval & repair.
+  const lowKnown = roundsOf(anthropicReport, 'low-effort-writes', 'known-api-feed-table')
+  assert.equal(lowKnown.rounds[0]!.effort, 'medium')
+  assert.equal(lowKnown.rounds[1]!.effort, 'low')
+  assert.equal(
+    roundsOf(anthropicReport, 'low-effort-writes', 'live-edit-repair').rounds.every((r) => r.effort === 'medium'),
+    true,
+  )
+
+  // TSK-381 test-on-save returns build + fresh rows together so model still inspects rows (7 -> 6 new, 4 -> 3 live).
+  assert.equal(roundsOf(anthropicReport, 'test-on-save', 'known-api-feed-table').totals.builderRounds, 6)
+  assert.equal(roundsOf(anthropicReport, 'test-on-save', 'live-edit-repair').totals.builderRounds, 3)
+
+  // Combined (TSK-382): install -> grouped write with test-on-save -> model inspects rows & reports (3 rounds).
+  const combinedAnthropic = roundsOf(anthropicReport, 'combined', 'known-api-feed-table')
+  assert.equal(combinedAnthropic.totals.builderRounds, 3)
+  assert.equal(combinedAnthropic.rounds[0]!.effort, 'medium')
+  assert.equal(combinedAnthropic.rounds[1]!.effort, 'low')
+  assert.equal(combinedAnthropic.rounds[2]!.effort, 'medium')
+
+  // Jaspers route (primary user route): grouped writes & test-on-save both activate (7 -> 3) while effort stays medium.
+  const jaspersReport = await runVariantComparisonReplay(1, 'jaspers')
+  const combinedJaspers = roundsOf(jaspersReport, 'combined', 'known-api-feed-table')
+  assert.equal(combinedJaspers.totals.builderRounds, 3)
+  assert.equal(
+    combinedJaspers.rounds.every((r) => r.effort === 'medium'),
+    true,
+  )
+
+  // Ollama route: grouped writes and low-effort flips remain off; test-on-save still saves 1 round safely.
+  const ollamaReport = await runVariantComparisonReplay(1, 'ollama')
+  assert.equal(roundsOf(ollamaReport, 'grouped-writes', 'known-api-feed-table').totals.builderRounds, 7)
+  assert.equal(roundsOf(ollamaReport, 'test-on-save', 'known-api-feed-table').totals.builderRounds, 6)
 })

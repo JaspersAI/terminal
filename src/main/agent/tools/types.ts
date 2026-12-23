@@ -1,4 +1,4 @@
-import type { ToolDefinition } from '../../../shared/llm/llm'
+import type { LlmEffort, ToolDefinition } from '../../../shared/llm/llm'
 
 /** What a tool call acts on: the workspace the request came from, even if another is on screen by the time it runs. */
 export interface ToolContext {
@@ -32,6 +32,8 @@ export interface ToolContext {
   fromTeammate?: boolean
   /** A task's run handed work to a room, whose conversation then has what came of it, so Central's does not. */
   handedToRoom?: () => void
+  /** Explicit reasoning effort requested by the user (`/deep`, `/fast`, or composer toggle) for this turn. */
+  explicitEffort?: LlmEffort
 }
 
 /**
