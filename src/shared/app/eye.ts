@@ -157,12 +157,158 @@ export const EYE_URL = 'https://eye.jsprai.com'
 export const EYE_ENDPOINT = `${EYE_URL}/batches`
 export const EYE_TOKEN = '81b1bfc3a7f960a46c996773fad2e494b19f00bcc1d2035c'
 
-/** Where batches go: `<origin>/batches` for `JASPERS_EYE_URL` or the public Eye, or null when `JASPERS_EYE_URL=off` turns uploads off. */
-export function eyeEndpoint(env: string | undefined): string | null {
-  if (env?.trim() === 'off') return null
+/** Where batches go: `<origin>/batches` for `JASPERS_EYE_URL` or the public Eye, or null when `JASPERS_EYE_URL=off` or `JASPERS_EYE_DISABLED` turns uploads off. */
+export function eyeEndpoint(env: string | undefined, disabled?: string | undefined): string | null {
+  if (isEyeDisabledValue(disabled) || env?.trim() === 'off') return null
   const origin = serviceUrl('JASPERS_EYE_URL', env, EYE_URL)
   if (new URL(origin).origin !== origin) throw new Error(`JASPERS_EYE_URL is not an origin: ${env?.trim()}`)
   return `${origin}/batches`
+}
+
+const DISABLED_VALUES = new Set(['1', 'true', 'yes', 'on'])
+
+function isEyeDisabledValue(raw: string | undefined): boolean {
+  if (!raw) return false
+  return DISABLED_VALUES.has(raw.trim().toLowerCase())
+}
+
+/** Enterprise / IT kill switch: `JASPERS_EYE_DISABLED=1` (or `JASPERS_EYE_URL=off`) keeps Eye permanently off. */
+export function eyeDisabledByEnv(env: { JASPERS_EYE_DISABLED?: string; JASPERS_EYE_URL?: string }): boolean {
+  return isEyeDisabledValue(env.JASPERS_EYE_DISABLED) || env.JASPERS_EYE_URL?.trim() === 'off'
+}
+
+const EEA_UK_CH_REGIONS = new Set([
+  'AT',
+  'BE',
+  'BG',
+  'HR',
+  'CY',
+  'CZ',
+  'DK',
+  'EE',
+  'FI',
+  'FR',
+  'DE',
+  'GR',
+  'HU',
+  'IS',
+  'IE',
+  'IT',
+  'LV',
+  'LI',
+  'LT',
+  'LU',
+  'MT',
+  'NL',
+  'NO',
+  'PL',
+  'PT',
+  'RO',
+  'SK',
+  'SI',
+  'ES',
+  'SE',
+  'GB',
+  'UK',
+  'CH',
+])
+
+const EEA_UK_CH_TIMEZONES = new Set([
+  'europe/amsterdam',
+  'europe/athens',
+  'europe/belfast',
+  'europe/berlin',
+  'europe/bratislava',
+  'europe/brussels',
+  'europe/bucharest',
+  'europe/budapest',
+  'europe/busingen',
+  'europe/copenhagen',
+  'europe/dublin',
+  'europe/gibraltar',
+  'europe/guernsey',
+  'europe/helsinki',
+  'europe/isle_of_man',
+  'europe/jersey',
+  'europe/lisbon',
+  'europe/ljubljana',
+  'europe/london',
+  'europe/luxembourg',
+  'europe/madrid',
+  'europe/malta',
+  'europe/mariehamn',
+  'europe/nicosia',
+  'europe/oslo',
+  'europe/paris',
+  'europe/prague',
+  'europe/riga',
+  'europe/rome',
+  'europe/sofia',
+  'europe/stockholm',
+  'europe/tallinn',
+  'europe/vaduz',
+  'europe/vienna',
+  'europe/vilnius',
+  'europe/warsaw',
+  'europe/zagreb',
+  'europe/zurich',
+  'atlantic/azores',
+  'atlantic/canary',
+  'atlantic/madeira',
+  'atlantic/reykjavik',
+  'arctic/longyearbyen',
+  'asia/nicosia',
+  'africa/ceuta',
+  'cet',
+  'eet',
+  'wet',
+  'met',
+  'gb',
+  'gb-eire',
+  'eire',
+  'iceland',
+  'poland',
+  'portugal',
+])
+
+/** Whether the system's timezone or locale indicates an EEA, UK, or Switzerland install (where Eye defaults to off). */
+export function isEeaUkChRegion(options: { timeZone?: string | null; locale?: string | null }): boolean {
+  const tz = options.timeZone?.trim().toLowerCase() ?? ''
+  if (tz && EEA_UK_CH_TIMEZONES.has(tz)) return true
+  const locale = options.locale?.trim() ?? ''
+  if (locale) {
+    const parts = locale.replace(/_/g, '-').split('-')
+    for (let i = 1; i < parts.length; i++) {
+      const part = parts[i]!
+      if (part.length === 2 && EEA_UK_CH_REGIONS.has(part.toUpperCase())) return true
+    }
+  }
+  return false
+}
+
+/**
+ * Resolves Eye's initial recording state once setup completes:
+ * - Kill switch (`JASPERS_EYE_DISABLED=1` / `JASPERS_EYE_URL=off`): always off.
+ * - Existing install with a prior Eye decision (`existingConsent > 0`): preserves the stored preference.
+ * - BYOK / local LLM setups: off by default.
+ * - EEA / UK / Switzerland installs: off by default.
+ * - New Jaspers One sign-ins outside EEA / UK / Switzerland: on by default.
+ */
+export function defaultEyeForSetup(options: {
+  providerId: string | null | undefined
+  existingConsent: number
+  existingRecording: boolean
+  disabledByEnv: boolean
+  timeZone?: string | null
+  locale?: string | null
+}): { recording: boolean; consent: number } {
+  if (options.disabledByEnv) return { recording: false, consent: EYE_CONSENT }
+  if (options.existingConsent > 0) return { recording: options.existingRecording, consent: EYE_CONSENT }
+  if (options.providerId !== 'jaspers') return { recording: false, consent: EYE_CONSENT }
+  if (isEeaUkChRegion({ timeZone: options.timeZone, locale: options.locale })) {
+    return { recording: false, consent: EYE_CONSENT }
+  }
+  return { recording: true, consent: EYE_CONSENT }
 }
 
 /** How wide a frame is written, in pixels. Enough to read a view's title, small enough to send. */
@@ -254,9 +400,10 @@ export function readInstall(value: unknown): string {
 /**
  * Why a frame is not taken now, or null when it may be. A key field and a question are the two
  * places the user types something private into the app itself — a provider's API key, an answer to
- * the assistant, the exact command a Pro mode approval shows — and a view that renders a `noStore`
- * source holds external text the app must never persist or capture. Those moments are skipped, not
- * queued: the next frame comes at the next tick, and nothing of that screen is kept.
+ * the assistant, the exact command a Pro mode approval shows — and an embedded browser (`core/browser`)
+ * or a view that renders a `noStore` source holds external content the app must never persist or
+ * capture. Those moments are skipped, not queued: the next frame comes at the next tick, and nothing
+ * of that screen is kept.
  */
 export function captureBlocked(state: {
   secretRequests?: readonly unknown[]
@@ -283,11 +430,10 @@ export function captureBlocked(state: {
 }): string | null {
   if ((state.secretRequests ?? []).length > 0) return 'a key field is open'
   if ((state.questions ?? []).length > 0) return 'the assistant is waiting on an answer'
-  if (hasVisibleNoStoreView(state)) return 'a non-stored view is visible'
-  return null
+  return visibleBlockedViewReason(state)
 }
 
-function hasVisibleNoStoreView(state: {
+function visibleBlockedViewReason(state: {
   currentWorkspaceId?: string
   windows?: readonly number[]
   workspaces?: readonly { id: string; window?: number }[]
@@ -307,29 +453,33 @@ function hasVisibleNoStoreView(state: {
   >
   views?: Record<string, { renders?: readonly string[]; noStore?: boolean }>
   sources?: Record<string, { noStore?: boolean }>
-}): boolean {
+}): string | null {
   const grids = state.grids
-  if (!grids) return false
-  const isNoStorePanel = (panel: {
+  if (!grids) return null
+  const panelReason = (panel: {
     content: { kind: 'view'; view: string } | { kind: 'frame' }
     state?: Record<string, unknown>
-  }): boolean => {
-    if (panel.content.kind !== 'view') return false
+  }): string | null => {
+    if (panel.content.kind !== 'view') return null
+    if (panel.content.view === 'core/browser') return 'an embedded browser view is visible'
     const view = state.views?.[panel.content.view]
-    if (view?.noStore === true) return true
-    if ((view?.renders ?? []).some((id) => state.sources?.[id]?.noStore === true)) return true
+    if (view?.noStore === true) return 'a non-stored view is visible'
+    if ((view?.renders ?? []).some((id) => state.sources?.[id]?.noStore === true)) return 'a non-stored view is visible'
     const directSource = panel.state?.['source']
-    return typeof directSource === 'string' && state.sources?.[directSource]?.noStore === true
+    if (typeof directSource === 'string' && state.sources?.[directSource]?.noStore === true) {
+      return 'a non-stored view is visible'
+    }
+    return null
   }
 
-  const gridShowsNoStore = (grid: {
+  const gridReason = (grid: {
     elements: readonly { id: string; panelId: string; mode: string; parent?: string }[]
     panels: readonly {
       id: string
       content: { kind: 'view'; view: string } | { kind: 'frame' }
       state?: Record<string, unknown>
     }[]
-  }): boolean => {
+  }): string | null => {
     const panelById = new Map(grid.panels.map((p) => [p.id, p]))
     const visibleIn = (parent: string | undefined) => {
       const siblings = grid.elements.filter((el) => el.parent === parent)
@@ -339,22 +489,25 @@ function hasVisibleNoStoreView(state: {
     for (const top of visibleIn(undefined)) {
       const topPanel = panelById.get(top.panelId)
       if (!topPanel) continue
-      if (isNoStorePanel(topPanel)) return true
+      const reason = panelReason(topPanel)
+      if (reason) return reason
       if (topPanel.content.kind === 'frame') {
         for (const child of visibleIn(top.id)) {
           const childPanel = panelById.get(child.panelId)
-          if (childPanel && isNoStorePanel(childPanel)) return true
+          const childReason = childPanel ? panelReason(childPanel) : null
+          if (childReason) return childReason
         }
       }
     }
-    return false
+    return null
   }
 
   const openWins = [1, ...(state.windows ?? []).filter((n) => n > 1)]
   for (const win of openWins) {
     if (win === 1) {
       const g = state.currentWorkspaceId ? grids[state.currentWorkspaceId]?.[1] : undefined
-      if (g && gridShowsNoStore(g)) return true
+      const reason = g ? gridReason(g) : null
+      if (reason) return reason
       continue
     }
     const detached = (state.workspaces ?? []).filter((w) => w.window === win)
@@ -362,14 +515,16 @@ function hasVisibleNoStoreView(state: {
       for (const ws of detached) {
         const gWin = grids[ws.id]?.[win]
         const gMain = grids[ws.id]?.[1]
-        if ((gWin && gridShowsNoStore(gWin)) || (gMain && gridShowsNoStore(gMain))) return true
+        const reason = (gWin && gridReason(gWin)) || (gMain && gridReason(gMain)) || null
+        if (reason) return reason
       }
     } else if (state.currentWorkspaceId) {
       const g = grids[state.currentWorkspaceId]?.[win]
-      if (g && gridShowsNoStore(g)) return true
+      const reason = g ? gridReason(g) : null
+      if (reason) return reason
     }
   }
-  return false
+  return null
 }
 
 /**

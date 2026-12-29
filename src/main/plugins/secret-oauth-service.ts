@@ -1,5 +1,6 @@
 import { shell } from 'electron'
 import { FLOW_TIMEOUT_MS, openLoopback } from '../app/loopback'
+import { bringToFront } from '../grid/windows'
 import { jaspersWakeDelayMs } from '../jaspers/jaspers'
 import { seal, unseal } from '../secrets'
 import { getState, update } from '../state'
@@ -65,7 +66,7 @@ const manager = createSecretOAuthManager({
   seal,
   unseal,
   openBrowser: (url) => void shell.openExternal(url),
-  openLoopback: (port) => openLoopback(FLOW_TIMEOUT_MS, { port, host: 'localhost' }),
+  openLoopback: (port) => openLoopback(FLOW_TIMEOUT_MS, { port, host: 'localhost', onReturn: bringToFront }),
   fetchImpl: fetch,
   now: Date.now,
   wakeDelayMs: jaspersWakeDelayMs,

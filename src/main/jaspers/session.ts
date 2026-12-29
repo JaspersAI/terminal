@@ -48,6 +48,10 @@ export interface SessionDeps {
 export interface Session {
   /** The browser flow, start to finish. Asked again while one is waiting on the browser, it opens that flow's page again and waits with it. */
   signIn(): Promise<void>
+  /** Sends a 6-digit sign-in code to `email` via Account's Supabase auth config, with no browser bounce. */
+  sendCode(email: string): Promise<void>
+  /** Verifies an emailed 6-digit code and exchanges it through Account's PKCE OAuth flow without opening a browser. */
+  verifyCode(email: string, code: string): Promise<void>
   /** Revokes the grant at Account, as far as it can, and forgets the sign-in either way. */
   signOut(): Promise<void>
   signedIn(): boolean
@@ -91,7 +95,17 @@ export class RefusedError extends Error {
 }
 
 const CLIENT_NAME = 'Jaspers Terminal'
+const DIRECT_REDIRECT_URI = 'http://127.0.0.1/callback'
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+const OTP_RE = /^[0-9]{6,10}$/
 const DEFAULT_WAKE_GRACE_MS = 15_000
+
+interface AccountAuthConfig {
+  supabase_url: string
+  supabase_anon_key: string
+  sign_up_open?: boolean
+  terms_version?: string
+}
 
 /** Account's word that a grant is over, which no retry mends; anything else it answers is a passing failure, and the tokens stay for the next try. */
 const GRANT_OVER = new Set([
@@ -244,6 +258,159 @@ export function createSession(deps: SessionDeps): Session {
     return running
   }
 
+  async function authConfig(): Promise<AccountAuthConfig> {
+    const response = await reach(`${deps.account}/auth/config.json`, { cache: 'no-store' })
+    if (response.status < 200 || response.status > 299) {
+      await response.body?.cancel()
+      throw new Error('Could not reach Jaspers sign-in settings. Try again in a moment.')
+    }
+    const raw = parse(await text(response)) as Partial<AccountAuthConfig> | null
+    const supabaseUrl = typeof raw?.supabase_url === 'string' ? raw.supabase_url.trim().replace(/\/+$/, '') : ''
+    const anonKey = typeof raw?.supabase_anon_key === 'string' ? raw.supabase_anon_key.trim() : ''
+    if (!supabaseUrl || !anonKey) {
+      throw new Error('Jaspers sign-in settings are incomplete. Try signing in through the browser.')
+    }
+    return {
+      supabase_url: supabaseUrl,
+      supabase_anon_key: anonKey,
+      sign_up_open: raw?.sign_up_open === true,
+      terms_version: typeof raw?.terms_version === 'string' ? raw.terms_version.trim() : undefined,
+    }
+  }
+
+  async function sendCode(rawEmail: string): Promise<void> {
+    const email = normalizeEmail(rawEmail)
+    const config = await authConfig()
+    const data = config.sign_up_open && config.terms_version ? { terms_version: config.terms_version } : undefined
+    const response = await reach(`${config.supabase_url}/auth/v1/otp`, {
+      method: 'POST',
+      headers: {
+        apikey: config.supabase_anon_key,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        email,
+        create_user: config.sign_up_open === true,
+        ...(data ? { data } : {}),
+      }),
+    })
+    if (response.status < 200 || response.status > 299) {
+      throw new Error(supabaseErrorWords(response.status, await text(response)))
+    }
+    await response.body?.cancel()
+  }
+
+  async function verifySupabaseOtp(
+    config: AccountAuthConfig,
+    email: string,
+    token: string,
+    type: 'email' | 'signup',
+  ): Promise<{ ok: true; accessToken: string } | { ok: false; status: number; body: string }> {
+    const response = await reach(`${config.supabase_url}/auth/v1/verify`, {
+      method: 'POST',
+      headers: {
+        apikey: config.supabase_anon_key,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ email, token, type }),
+    })
+    const body = await text(response)
+    if (response.status < 200 || response.status > 299) {
+      return { ok: false, status: response.status, body }
+    }
+    const parsed = parse(body) as { access_token?: unknown; session?: { access_token?: unknown } } | null
+    const accessToken =
+      typeof parsed?.access_token === 'string'
+        ? parsed.access_token
+        : typeof parsed?.session?.access_token === 'string'
+          ? parsed.session.access_token
+          : ''
+    if (!accessToken) throw new Error('Sign-in did not return a session. Request a new code and try again.')
+    return { ok: true, accessToken }
+  }
+
+  async function verifyCode(rawEmail: string, rawCode: string): Promise<void> {
+    const email = normalizeEmail(rawEmail)
+    const code = rawCode.replace(/\s+/g, '')
+    if (!OTP_RE.test(code)) throw new Error('Enter the 6-digit code from your email.')
+    const config = await authConfig()
+    let verified = await verifySupabaseOtp(config, email, code, 'email')
+    if (!verified.ok && config.sign_up_open) {
+      const retry = await verifySupabaseOtp(config, email, code, 'signup')
+      if (retry.ok) verified = retry
+    }
+    if (!verified.ok) throw new Error(supabaseErrorWords(verified.status, verified.body))
+
+    const found = await discover()
+    const client = await registerClient(deps.account, {
+      metadata: found,
+      clientMetadata: {
+        client_name: CLIENT_NAME,
+        redirect_uris: [DIRECT_REDIRECT_URI],
+        grant_types: ['authorization_code', 'refresh_token'],
+        response_types: ['code'],
+        token_endpoint_auth_method: 'none',
+        scope: JASPERS_SCOPE,
+      },
+      fetchFn: deps.fetch,
+    })
+    const state = randomUUID()
+    const { authorizationUrl, codeVerifier } = await startAuthorization(deps.account, {
+      metadata: found,
+      clientInformation: client,
+      redirectUrl: DIRECT_REDIRECT_URI,
+      scope: JASPERS_SCOPE,
+      state,
+    })
+    authorizationUrl.searchParams.set('resource', deps.account)
+
+    const authResponse = await reach(authorizationUrl.toString(), { method: 'GET', redirect: 'manual' })
+    const location = authResponse.headers.get('location')
+    await authResponse.body?.cancel()
+    if (!location) {
+      throw new Error('Could not start Jaspers authorization. Try signing in through the browser.')
+    }
+    const requestId = new URL(location, deps.account).searchParams.get('request_id')
+    if (!requestId) {
+      throw new Error('Could not start Jaspers authorization. Try signing in through the browser.')
+    }
+
+    const decisionResponse = await reach(`${deps.account}/oauth/decision`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${verified.accessToken}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ request_id: requestId, approve: true }),
+    })
+    const decisionBody = await text(decisionResponse)
+    if (decisionResponse.status < 200 || decisionResponse.status > 299) {
+      throw new Error('Could not complete Jaspers sign-in. Try again in a moment.')
+    }
+    const decision = parse(decisionBody) as { redirect_url?: unknown } | null
+    if (typeof decision?.redirect_url !== 'string') {
+      throw new Error('Could not complete Jaspers sign-in. Try again in a moment.')
+    }
+    const returned = new URL(decision.redirect_url)
+    const oauthError = returned.searchParams.get('error')
+    if (oauthError) throw new Error(`Jaspers refused sign-in: ${oauthError}.`)
+    if (returned.searchParams.get('state') !== state) {
+      throw new Error('Sign-in reply did not match this request. Try again.')
+    }
+    const authorizationCode = returned.searchParams.get('code')
+    if (!authorizationCode) throw new Error('Sign-in returned no authorization code. Try again.')
+
+    const answer = await exchangeAuthorization(deps.account, {
+      metadata: found,
+      clientInformation: client,
+      authorizationCode,
+      codeVerifier,
+      redirectUri: DIRECT_REDIRECT_URI,
+      fetchFn: deps.fetch,
+    })
+    keep(client, answer)
+  }
+
   /** One renewal for everyone asking at once: a rotating refresh token presented twice ends the whole grant. */
   function renew(spent: JaspersTokens): Promise<JaspersTokens | null> {
     renewing ??= exchange(spent).finally(() => {
@@ -384,6 +551,8 @@ export function createSession(deps: SessionDeps): Session {
 
   return {
     signIn,
+    sendCode,
+    verifyCode,
     signOut,
     signedIn: () => deps.read().tokens !== null,
     check,
@@ -394,6 +563,36 @@ export function createSession(deps: SessionDeps): Session {
     fetch: asAccount,
     call,
   }
+}
+
+function normalizeEmail(raw: string): string {
+  const email = raw.trim()
+  if (!email || /[\u0000-\u001f\u007f]/.test(email) || !EMAIL_RE.test(email)) {
+    throw new Error('Enter a valid email address.')
+  }
+  return email
+}
+
+function supabaseErrorWords(status: number, body: string): string {
+  const parsed = parse(body) as {
+    error_code?: unknown
+    code?: unknown
+    msg?: unknown
+    message?: unknown
+    error_description?: unknown
+  } | null
+  const code = String(parsed?.error_code ?? parsed?.code ?? '').toLowerCase()
+  const message = String(parsed?.msg ?? parsed?.error_description ?? parsed?.message ?? '').trim()
+  if (code === 'otp_disabled' || code === 'signup_disabled' || /signups? not allowed/i.test(message)) {
+    return 'No Jaspers account uses that address. Accounts are by invitation for now.'
+  }
+  if (status === 429 || code === 'over_email_send_rate_limit' || /rate limit|too many/i.test(message)) {
+    return 'Please wait a moment before requesting another code.'
+  }
+  if (code === 'otp_expired' || /expired|invalid|token/i.test(message)) {
+    return 'That code is wrong or has expired. Send a new one.'
+  }
+  return message || `Sign-in failed (HTTP ${status}). Try again in a moment.`
 }
 
 /** Pulls and validates the latest Terms of Use from `url`; null when unreachable or invalid. */

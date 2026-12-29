@@ -37,7 +37,7 @@ import {
   type StoredArchivedWorkspace,
 } from '../shared/tabs/archive'
 import { isTheme, type Theme } from '../shared/app/theme'
-import { EYE_OFF, readEye, type StoredEye } from '../shared/app/eye'
+import { EYE_OFF, eyeDisabledByEnv, readEye, type StoredEye } from '../shared/app/eye'
 import { SIGNED_OUT, loadTermsState, readStoredJaspers, type StoredJaspers } from '../shared/app/jaspers'
 import { PRO_MODE_OFF, readProMode, type ProMode } from '../shared/app/pro-mode'
 import { EMPTY_COLLAB } from '../shared/collab/collab'
@@ -255,6 +255,9 @@ export function load(): MainState {
     typeof state.loopSeq === 'number' && Number.isInteger(state.loopSeq) && state.loopSeq >= 0 ? state.loopSeq : 0
   const loopSeq = globalSeq(loops, archivedWorkspaces, archivedRooms, storedLoopSeq)
   const eye = readEye(state.eye)
+  if (eyeDisabledByEnv(process.env)) {
+    eye.recording = false
+  }
   // An install is told apart by an id made once. A file without one gets it now, and it is written with
   // the first change, as the workspace patches above are.
   if (!eye.install) {

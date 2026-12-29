@@ -1,10 +1,18 @@
 # Eye
 
-Eye's live feedback sharing shows the team how you use Jaspers, so they can learn from it: a picture of the app's own windows as things change, what you do in the app, each request you make to the assistant with every step it took, and how the app performs. It is **off** until you turn it on, it asks you once before it ever captures anything, and nothing in the app can turn it on for you — the assistant has no tool that reaches the setting, so it can neither start live feedback sharing, stop it, nor read a frame. The switch is the one setting: where what is shared goes, when a picture is taken, and what is in one are the app's, not yours to configure.
+Eye's live diagnostic and feedback sharing shows the team how Jaspers Terminal behaves in use, so we can diagnose defects and improve the app: a picture of the app's own windows as things change, what you do in the app, each request you make to the assistant with every step it took, and how the app performs. Nothing in the app's assistant can change the setting — the assistant has no tool that reaches Eye, so it can neither start sharing, stop it, nor read a frame.
 
-## The first time
+## Defaults and controls
 
-The first launch after Eye existed asks, once, in plain words: what a picture is of, how often one is taken, what is kept of a request, that it goes to Jaspers, and what is never in any of it. **Start Eye** turns it on; **Not now** leaves it off. Either answer is remembered, so the question is asked once and never again, unless what Eye records changes: then it is asked again, in the new words, and nothing is captured until you answer. You can change your mind at any time from the dot or from **Settings > Eye**.
+Eye consent is included in the [Terms of Use](https://jsprai.com/terms) and [Privacy Policy](https://jsprai.com/privacy) accepted on first launch (with no separate blocking Eye modal):
+
+- **New Jaspers One sign-ins outside the EEA, UK, and Switzerland:** Eye is **on** by default.
+- **Bring-your-own-key (BYOK) and local-model setups:** Eye is **off** by default.
+- **Installs in the EEA, UK, and Switzerland** (detected from system timezone/locale): Eye is **off** by default.
+- **Existing installs with Eye off:** your preference is preserved across updates and is never flipped back on.
+- **Enterprise / IT kill switch:** setting `JASPERS_EYE_DISABLED=1` (or `JASPERS_EYE_URL=off`) keeps Eye permanently off and disables uploads.
+
+You can turn Eye on or off at any time from the persistent Eye dot in the workspace bar or from **Settings > Jaspers Eye**.
 
 ## The dot
 
@@ -34,7 +42,7 @@ Feedback goes whether live feedback sharing is on or off: pressing Send is your 
 - What is written in cells and notes: that a cell or a note holds something, never what. A note's words are masked wherever they would appear, as a key is, and the assistant's tools that read and write cells are kept without what they read or wrote. What the assistant says about them in its own words is part of its answer.
 - Keys, passwords, and tokens the app holds, and the email you sign in with: every one is masked out of everything Eye writes. A key pasted into a key field is never in a frame. Your home folder's name is written as `~`.
 - What a view draws inside its own frame, beyond how it is set.
-- Anything at all while a key field or a question is on screen. A frame would show the API key you are pasting, or the exact command a [Pro mode](pro-mode.md) approval is waiting on, so that tick is skipped entirely (`captureBlocked`) and nothing of that screen is kept. The next frame comes at the next interval. The local [Pro mode](pro-mode.md) audit log (`~/Jaspers/data/shell.jsonl`) also stays on your machine and is never part of Eye's folder.
+- Anything at all while a key field, a question/confirmation prompt, an embedded browser (`core/browser`) webview, or a non-stored (`noStore`) plugin view is visible on screen. Those ticks are skipped entirely (`captureBlocked`) and nothing of that screen is kept. The next frame comes once those views are closed or hidden. The local [Pro mode](pro-mode.md) audit log (`~/Jaspers/data/shell.jsonl`) also stays on your machine and is never part of Eye's folder.
 
 ## Where it goes
 
@@ -42,13 +50,13 @@ Into `~/Jaspers/data/eye`, one folder per app run, holding that run's frames, a 
 
 Everything is posted to Jaspers, at `eye.jsprai.com`, as soon as it is whole: a frame moments after it is taken, and the telemetry file in parts as lines are written to it. A frame is deleted here only once the server has taken it, and a server that asks for later is retried, backing off from 30 seconds to an hour; until then it sits in that folder under its caps — the oldest run's folder goes when the queue passes 500 MB or seven days. The telemetry file of the current run stays whole until the app quits, and is sent whole once more at the next launch, which the server treats as nothing new.
 
-What arrives is filed under this install's id, a random id made once and shown in **Settings > Eye**: no name, email, or account goes with it, and nothing ties the id to you unless you tell the team what yours is, which is how they find your sessions. Nothing is sent while Eye is off except feedback you send yourself, and nothing asks you for an address or a token: the app knows where to send.
+What arrives is filed under this install's id, a random id made once and shown in **Settings > Eye**: no name, email, or account goes with it, and nothing ties the id to you unless you tell the team what yours is (for example to look up a session or request immediate deletion via `info@jsprai.com`). Server-side sessions, frames, telemetry, and triage judgments on `eye.jsprai.com` are automatically purged after **30 days**, processed on Google Cloud (including Vertex AI) and TypeSafe under zero-training terms, and are never used to train AI models. Nothing is sent while Eye is off except feedback you send yourself, and nothing asks you for an address or a token: the app knows where to send.
 
 ## Settings
 
 | Setting | What it does |
 | --- | --- |
-| Live feedback sharing | On or off. Off by default, and off in a fresh install until you answer the first-run question. |
+| Live feedback sharing | On or off. Default-on for new Jaspers One sign-ins outside the EEA, UK, and Switzerland; default-off for BYOK/local setups, EEA/UK/Switzerland installs, and existing opt-out installs; force-off when `JASPERS_EYE_DISABLED=1`. |
 | Captured | Not a setting: frames taken and requests kept since Jaspers started, and what the folder holds now. |
 | This install | Not a setting: the id your sessions are filed under. |
 | Folder | **Reveal the folder** opens `~/Jaspers/data/eye`. |

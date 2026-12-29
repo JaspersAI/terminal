@@ -247,6 +247,27 @@ export function showAll(): void {
   windowOf(MAIN_WINDOW)?.focus()
 }
 
+/**
+ * Snaps the focused (or main) window back to the foreground after a browser loopback callback.
+ * On Windows, toggling `alwaysOnTop` briefly bypasses `SetForegroundWindow` background focus lock.
+ */
+export function bringToFront(): void {
+  const win = windowOf(focused) ?? windowOf(MAIN_WINDOW)
+  if (!win || win.isDestroyed()) return
+  if (win.isMinimized()) win.restore()
+  if (process.platform === 'win32') {
+    const pinned = win.isAlwaysOnTop()
+    win.setAlwaysOnTop(true)
+    win.show()
+    win.focus()
+    if (!pinned) win.setAlwaysOnTop(false)
+    return
+  }
+  win.show()
+  if (process.platform === 'darwin') app.focus({ steal: true })
+  win.focus()
+}
+
 /** Shows the windows and asks the focused (or main) window to open Settings on `pane`. */
 export function openSettingsWindow(pane?: SettingsPane): void {
   showAll()

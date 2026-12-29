@@ -87,12 +87,11 @@ after(async () => {
   await exited
 })
 
-test('opens on the welcome screen', async () => {
+test('opens on the single-screen Jaspers One sign-in dialog', async () => {
   await page.waitForSelector('#root > *', { timeout: 30_000 })
-  const accept = page.getByRole('button', { name: 'Accept' })
-  await accept.waitFor({ timeout: 10_000 })
-  await accept.click()
-  await page.getByRole('button', { name: 'Begin setup' }).waitFor({ timeout: 10_000 })
+  await page.getByRole('heading', { name: 'Sign in to Jaspers One' }).waitFor({ timeout: 10_000 })
+  await page.getByRole('button', { name: 'Email me a sign-in code' }).waitFor({ timeout: 10_000 })
+  await page.getByRole('button', { name: 'Use your own API key or local model' }).waitFor({ timeout: 10_000 })
 })
 
 test('shows its window once the page has rendered, and not before', async () => {
@@ -136,6 +135,7 @@ test('carries the feed and the signer the repo configured', () => {
 test('puts a note on the grid once setup is skipped', async () => {
   // Setup wants a model. A local one that is not there is enough: nothing here talks to it.
   await page.evaluate(async () => {
+    await window.app.state.dispatch({ type: 'terms.accept' })
     await window.app.state.dispatch({
       type: 'provider.set',
       kind: 'llm',
@@ -154,7 +154,7 @@ test('puts a note on the grid once setup is skipped', async () => {
       placement: { rect: { x: 0, y: 0, w: 8, h: 6 } },
     })
   })
-  const note = page.locator('[id^=element-] textarea')
+  const note = page.locator('[id^=element-] textarea[aria-label="Note"]')
   await note.waitFor({ timeout: 10_000 })
   assert.equal(await note.inputValue(), 'The packaged app, opened by the smoke test.')
 })
