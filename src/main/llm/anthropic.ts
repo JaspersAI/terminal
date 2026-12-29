@@ -1,10 +1,11 @@
-import { post, sse } from './http.ts'
+import { post, ProviderError, sse } from './http.ts'
 import type { ProviderConfig } from '../secrets'
 import { getAttachedImages } from '../agent/attachments.ts'
 import { INSTRUCTIONS, LARGE, WHOLE_MAX as ASIDE_WHOLE_MAX } from '../../shared/agent/aside.ts'
 import { trimToolCalls } from '../../shared/agent/rounds.ts'
 import { cutShort } from '../../shared/agent/stop.ts'
 import { added } from '../../shared/agent/transcript.ts'
+import { STALLED_TURN_MS } from '../../shared/llm/limits.ts'
 import type { Completion, CompleteOptions, ToolDefinition, Turn } from '../../shared/llm/llm'
 import {
   streams,
@@ -339,8 +340,10 @@ async function send(
   if (streams(options, model)) {
     const streamed = JSON.stringify({ ...body, stream: true })
     for (let reset = 0; ; reset++) {
+      const attemptBegan = Date.now()
       let sawFrame = false
       let emittedText = false
+      let sawCall = false
       const reader = anthropicStream(
         options.onText
           ? (delta) => {
@@ -349,7 +352,10 @@ async function send(
             }
           : undefined,
         options.onThinking,
-        options.onCall,
+        (name) => {
+          sawCall = true
+          options.onCall?.(name)
+        },
       )
       const requestHeaders = reset > 0 ? { ...headers, connection: 'close' } : headers
       try {
@@ -364,8 +370,21 @@ async function send(
         return readAnthropic(reader.done())
       } catch (err) {
         if (reader.finished() && canSalvageStream(err, options.signal)) return readAnthropic(reader.done())
-        if (sawFrame && !emittedText && !options.signal?.aborted && reset < RESET_RETRIES && isConnectionDrop(err)) {
+        const elapsedMs = Date.now() - attemptBegan
+        if (
+          sawFrame &&
+          !emittedText &&
+          !sawCall &&
+          elapsedMs < STALLED_TURN_MS &&
+          !options.signal?.aborted &&
+          reset < RESET_RETRIES &&
+          isConnectionDrop(err)
+        ) {
           continue
+        }
+        if (sawCall && !options.signal?.aborted && isConnectionDrop(err)) {
+          const message = err instanceof Error ? err.message : String(err)
+          throw new ProviderError(message, null, null, true)
         }
         if (!refusedStreaming(err)) throw err
         withoutStreaming.add(model)

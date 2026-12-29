@@ -55,10 +55,15 @@ test('TSK-378 replay matrix distinguishes complete, buffered, cut, malformed, ca
     assert.equal(gw524.failureOrigin, 'gateway_timeout')
     assert.equal(gw524.stats.httpStatus, 524)
 
-    // Mid-stream disconnect fails cleanly; disconnect after terminal event salvages the completed reply.
+    // Mid-stream disconnect fails cleanly without silently repeating the full generation 3x;
+    // disconnect after terminal event salvages the completed reply.
     const dropMid = byScenario('disconnect-mid-stream')
     assert.equal(dropMid.ok, false)
     assert.equal(dropMid.failureOrigin, 'stream_disconnect')
+    assert.ok(
+      dropMid.stats.toolArgBytes <= dropMid.expectedArgBytes,
+      `${api} mid-stream drop should not repeat tool generation (got ${dropMid.stats.toolArgBytes} > ${dropMid.expectedArgBytes})`,
+    )
 
     const dropAfter = byScenario('disconnect-after-finish-salvage')
     assert.equal(dropAfter.ok, true, `${api}/disconnect-after-finish-salvage failed: ${dropAfter.errorMessage}`)

@@ -1,6 +1,6 @@
 import type { FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js'
 import { formatFetchFailure, formatStreamDropFailure } from '../../shared/llm/connectivity.ts'
-import { retryAfter, SLEEP_INTERRUPTED_MESSAGE } from '../../shared/llm/limits.ts'
+import { retryAfter, SLEEP_INTERRUPTED_MESSAGE, STALLED_TURN_MS } from '../../shared/llm/limits.ts'
 import type { Provider } from '../../shared/llm/providers'
 import { SSE_DONE, sseFrames, sseTail } from '../../shared/llm/sse.ts'
 import { messageOf } from '../../shared/rpc.ts'
@@ -26,12 +26,24 @@ export class ProviderError extends Error {
   readonly status: number | null
   /** How long the provider asked to be left alone, from `retry-after`. */
   readonly retryAfterMs: number | null
+  /** True when a streamed socket dropped after tool-call generation had already begun. */
+  readonly afterToolCall: boolean
+  /** Single-attempt elapsed duration when thrown from `request.ts`, preventing cumulative retries from faking a stall. */
+  readonly attemptMs: number | undefined
 
-  constructor(message: string, status: number | null = null, retryAfterMs: number | null = null) {
+  constructor(
+    message: string,
+    status: number | null = null,
+    retryAfterMs: number | null = null,
+    afterToolCall = false,
+    attemptMs?: number,
+  ) {
     super(message)
     this.name = 'ProviderError'
     this.status = status
     this.retryAfterMs = retryAfterMs
+    this.afterToolCall = afterToolCall
+    this.attemptMs = attemptMs
   }
 }
 
@@ -49,6 +61,7 @@ export async function post<T>(
   inFlight.add(onSleep)
   try {
     for (let reset = 0; ; reset++) {
+      const attemptBegan = Date.now()
       let response: Response
       const limit = AbortSignal.timeout(timeoutMs)
       const requestSignal = AbortSignal.any(signal ? [limit, sleep.signal, signal] : [limit, sleep.signal])
@@ -62,7 +75,13 @@ export async function post<T>(
         })
       } catch (err) {
         const online = isLlmOnline()
-        if (!requestSignal.aborted && reset < RESET_RETRIES && online && isConnectionDrop(new Error(messageOf(err)))) {
+        if (
+          !requestSignal.aborted &&
+          Date.now() - attemptBegan < STALLED_TURN_MS &&
+          reset < RESET_RETRIES &&
+          online &&
+          isConnectionDrop(new Error(messageOf(err)))
+        ) {
           continue
         }
         throw new ProviderError(formatFetchFailure(provider.name, err, url, online))
@@ -73,7 +92,13 @@ export async function post<T>(
         text = await response.text()
       } catch (err) {
         const online = isLlmOnline()
-        if (!requestSignal.aborted && reset < RESET_RETRIES && online && isConnectionDrop(new Error(messageOf(err)))) {
+        if (
+          !requestSignal.aborted &&
+          Date.now() - attemptBegan < STALLED_TURN_MS &&
+          reset < RESET_RETRIES &&
+          online &&
+          isConnectionDrop(new Error(messageOf(err)))
+        ) {
           continue
         }
         throw new ProviderError(formatStreamDropFailure(provider.name, err, url, online))
@@ -292,6 +317,7 @@ export async function* sse(
       : undefined
   try {
     for (let reset = 0; ; reset++) {
+      const attemptBegan = Date.now()
       heard(quietMs)
       let yielded = false
       let response: Response
@@ -311,6 +337,7 @@ export async function* sse(
         if (
           !signal?.aborted &&
           !quiet.signal.aborted &&
+          Date.now() - attemptBegan < STALLED_TURN_MS &&
           reset < RESET_RETRIES &&
           online &&
           isConnectionDrop(new Error(messageOf(err)))
@@ -344,6 +371,7 @@ export async function* sse(
               !yielded &&
               !signal?.aborted &&
               !quiet.signal.aborted &&
+              Date.now() - attemptBegan < STALLED_TURN_MS &&
               reset < RESET_RETRIES &&
               online &&
               isConnectionDrop(new Error(messageOf(err)))

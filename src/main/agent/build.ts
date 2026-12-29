@@ -1,7 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { readBuilderExperiments } from '../../shared/agent/build/experiments'
 import { describeFolder } from '../../shared/agent/build/files'
-import { builderRound, builderSystem } from '../../shared/agent/build/prompt'
+import { builderRound } from '../../shared/agent/build/prompt'
 import { forkOf } from '../../shared/agent/fork'
 import { closeOff } from '../../shared/agent/history'
 import { resumedAfterStall, TIMEOUT_NOTE } from '../../shared/agent/stop'
@@ -12,6 +13,7 @@ import { loopsOf, usePlugin } from '../loops/loops'
 import { getState, subscribe } from '../state'
 import { agentLoop } from './agent'
 import { REFERENCE } from './build/reference'
+import { createBuilderLoopHooks } from './build/hooks'
 import {
   approvalEndedMessage,
   pluginLine,
@@ -125,7 +127,7 @@ export async function runBuild(request: string, rawId: string, parent: ToolConte
   if (!isPluginId(id)) {
     throw new Error(`Give the plugin an id: lower-case letters, digits, and dashes, like fred or sec-filings.`)
   }
-  const config = configuredFor(buildChat(id))
+  const config = configuredFor(buildChat(id), parent.explicitEffort ? { effort: parent.explicitEffort } : undefined)
   const folder = await openFolder(id, ownerOf(id))
   const session: BuildSession = { id, request, folder, guard: {} }
   const controller = new AbortController()
@@ -158,6 +160,34 @@ export async function runBuild(request: string, rawId: string, parent: ToolConte
   let ranOut = false
   let text: string
   let builtPlugin = getState().plugins[id]
+  const experiments = readBuilderExperiments(process.env)
+  const startedLive = folder.live
+  const explicitEffort = parent.explicitEffort !== undefined
+  const hooks = createBuilderLoopHooks({
+    experiments,
+    provider: config.provider,
+    defaultEffort: config.effort,
+    explicitEffort,
+    reference: REFERENCE,
+    request,
+    history,
+    startedLive,
+    isLive: () => session.folder.live,
+    hasEntry: () => fs.existsSync(path.join(session.folder.dir, 'plugin.tsx')),
+    listFiles: () => listFilesSync(session.folder),
+    pluginInfo: () => getState().plugins[id],
+    runContext: () => ({
+      request,
+      id,
+      taken: Object.keys(getState().plugins).filter((other) => other !== id),
+      search: searchAvailable(),
+      platform: process.platform,
+      live: session.folder.live,
+      begun: !session.folder.live && begun,
+      built,
+      memories,
+    }),
+  })
   const roundState = (note?: string): string =>
     builderRound(
       describeFolder(listFilesSync(session.folder)),
@@ -174,22 +204,11 @@ export async function runBuild(request: string, rawId: string, parent: ToolConte
       history,
       context,
       prompt: {
-        system: () =>
-          builderSystem(REFERENCE, {
-            request,
-            id,
-            taken: Object.keys(getState().plugins).filter((other) => other !== id),
-            search: searchAvailable(),
-            platform: process.platform,
-            live: session.folder.live,
-            begun: !session.folder.live && begun,
-            built,
-            memories,
-          }),
+        system: hooks.system,
         round: () => roundState(),
       },
       tools: () => [
-        ...builderTools(session, context),
+        ...builderTools(session, context, { testOnSave: experiments.testOnSave }),
         ...codingMemoryTools,
         ...sourceTools(),
         ...conversationTools.filter((tool) => tool.name === 'ask_user'),
@@ -200,6 +219,10 @@ export async function runBuild(request: string, rawId: string, parent: ToolConte
       // a single call. This is the least it needs; a provider that gives more room keeps it.
       maxTokens: 16_000,
       lowEffortFirstRound: stalledBefore,
+      roundEffort: () => hooks.roundEffort(),
+      beforeCalls: hooks.beforeCalls,
+      onTimeoutOrCut: hooks.onTimeoutOrCut,
+      afterCalls: hooks.afterCalls,
       rounds: BUILD_ROUNDS,
       outOfRounds: () => {
         ranOut = true

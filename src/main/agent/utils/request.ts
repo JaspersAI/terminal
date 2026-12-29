@@ -68,6 +68,7 @@ export async function request({
 }: RoundRequest): Promise<Completion> {
   const signal = entry.controller.signal
   const says = saidOf(entry.origin, shown)
+  let toolCallDrops = 0
   for (let attempt = 0; ; attempt++) {
     const text = says.text ? streamer(entry.runId) : null
     // Said only while the reply arrives: it ends the moment the reply is over, however that was, so
@@ -134,6 +135,9 @@ export async function request({
         retryAfterMs,
       })
       if (signal.aborted) throw err
+      const afterToolCall = err instanceof ProviderError && err.afterToolCall
+      const priorToolCallDrops = toolCallDrops
+      if (afterToolCall) toolCallDrops++
       const decision = shouldRetryRoundError({
         message,
         attempt,
@@ -143,13 +147,24 @@ export async function request({
         restateOnTimeout,
         abortOnSleep,
         sleeping: isLlmSleeping(),
+        afterToolCall,
+        toolCallDrops: priorToolCallDrops,
       })
       if (decision.sleepInterrupted && !isLlmSleeping()) {
         wakeLlm()
       }
       if (decision.action === 'throw') {
         if (decision.sleepInterrupted && !/across sleep|\bwhile the computer is sleeping or waking\b/i.test(message)) {
-          throw new ProviderError(`${config.provider.name}: ${SLEEP_INTERRUPTED_MESSAGE}`, status, retryAfterMs)
+          throw new ProviderError(
+            `${config.provider.name}: ${SLEEP_INTERRUPTED_MESSAGE}`,
+            status,
+            retryAfterMs,
+            afterToolCall,
+            elapsedMs,
+          )
+        }
+        if (err instanceof ProviderError) {
+          throw new ProviderError(err.message, err.status, err.retryAfterMs, err.afterToolCall, elapsedMs)
         }
         throw err
       }

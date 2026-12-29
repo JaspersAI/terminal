@@ -5,7 +5,7 @@ import { CENTRAL_CHAT, closeOff } from '../../shared/agent/history'
 import { failedNote, mask, STOPPED_NOTE } from '../../shared/agent/transcript'
 import { handedTurn } from '../../shared/agent/typed'
 import type { Place } from '../../shared/agent/asking'
-import type { Turn } from '../../shared/llm/llm'
+import type { LlmEffort, Turn } from '../../shared/llm/llm'
 import { isSleepWakeError, TASK_EXCLUDED_TOOLS } from '../../shared/tasks/tasks'
 import { asksFor, withoutSecretPrompts } from '../actions'
 import { fileExchange } from '../data/store'
@@ -77,6 +77,8 @@ export interface Asked {
   model?: string | null
   /** Optional run-level routing override (`/deep`, `/fast`, composer toggle, attachment floor, or surface). */
   routing?: WorkRouting
+  /** Explicit effort pinned by the user (`/deep`, `/fast`, or composer toggle), forwarded to sub-loops like `build_plugin`. */
+  explicitEffort?: LlmEffort
   /** Optional shown question override when slash routing directives (`/deep`, `/fast`) were stripped from `input`. */
   shownInput?: string
   /** Optional escalation callback for `fast` rooms when deterministic runtime triggers fire. */
@@ -130,6 +132,7 @@ export async function userRequest({
   manualTask,
   model,
   routing,
+  explicitEffort,
   shownInput,
   onEscalate,
   added,
@@ -189,6 +192,7 @@ export async function userRequest({
     ...(task === undefined ? {} : { task }),
     ...(manualTask ? { manualTask: true } : {}),
     ...(fromTeammate ? { fromTeammate: true } : {}),
+    ...(explicitEffort ? { explicitEffort } : {}),
   }
   const asked: Turn = { role: 'user', text: turnText(input, written), context: state() }
   // The thread is kept as the run goes, from the user's own message on.

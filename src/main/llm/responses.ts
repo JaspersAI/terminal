@@ -1,8 +1,9 @@
-import { post, sse } from './http.ts'
+import { post, ProviderError, sse } from './http.ts'
 import type { ProviderConfig } from '../secrets'
 import { getAttachedImages } from '../agent/attachments.ts'
 import { trimToolCalls } from '../../shared/agent/rounds.ts'
 import { cutShort } from '../../shared/agent/stop.ts'
+import { STALLED_TURN_MS } from '../../shared/llm/limits.ts'
 import type { Completion, CompleteOptions, Effort, ToolDefinition, Turn } from '../../shared/llm/llm'
 import {
   streams,
@@ -68,8 +69,10 @@ export async function openaiResponses(
     if (streams(options, model)) {
       const streamed = JSON.stringify({ ...body, stream: true })
       for (let reset = 0; ; reset++) {
+        const attemptBegan = Date.now()
         let sawFrame = false
         let emittedText = false
+        let sawCall = false
         const reader = responsesStream(
           options.onText
             ? (delta) => {
@@ -77,7 +80,10 @@ export async function openaiResponses(
                 options.onText?.(delta)
               }
             : undefined,
-          options.onCall,
+          (name) => {
+            sawCall = true
+            options.onCall?.(name)
+          },
         )
         const requestHeaders = reset > 0 ? { ...headers, connection: 'close' } : headers
         try {
@@ -89,8 +95,21 @@ export async function openaiResponses(
           return reader.done()
         } catch (err) {
           if (reader.finished() && canSalvageStream(err, options.signal)) return reader.done()
-          if (sawFrame && !emittedText && !options.signal?.aborted && reset < RESET_RETRIES && isConnectionDrop(err)) {
+          const elapsedMs = Date.now() - attemptBegan
+          if (
+            sawFrame &&
+            !emittedText &&
+            !sawCall &&
+            elapsedMs < STALLED_TURN_MS &&
+            !options.signal?.aborted &&
+            reset < RESET_RETRIES &&
+            isConnectionDrop(err)
+          ) {
             continue
+          }
+          if (sawCall && !options.signal?.aborted && isConnectionDrop(err)) {
+            const message = err instanceof Error ? err.message : String(err)
+            throw new ProviderError(message, null, null, true)
           }
           if (!refusedStreaming(err)) throw err
           withoutStreaming.add(model)
